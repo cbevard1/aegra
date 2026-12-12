@@ -1,0 +1,44 @@
+# Worker takeover regression
+
+Run this case explicitly from the repository root on Linux or macOS. Export
+`DATABASE_URL` (PostgreSQL) and `REDIS_URL` for disposable test services. Use a
+dedicated database with no other Aegra servers attached. Startup runs migrations
+and the reaper examines every active run. The tests create threads and runs, and
+use a fresh Redis key prefix for each scenario.
+
+```sh
+uv run --package aegra-api pytest libs/aegra-api/tests/e2e/multi_instance/test_takeover.py -v
+```
+
+Pytest starts two local production servers on ephemeral loopback ports, with
+Redis workers, both streaming protocols enabled and a two-step test graph.
+It starts A first so Redis serves its blocked dequeue first. Each worker has
+one execution slot. A cannot take back the queued run while paused. B serves
+the HTTP requests and uses a longer timeout so its waiters stay open when A's
+deadline passes. Only the child processes receive signals. The context manager
+resumes A on every exit, including failed assertions, and shuts down both servers.
+
+## Reusing the scenario
+
+Use a fresh `tmp_path` per test. In `async with cluster(tmp_path, owner_timeout=60) as servers`,
+drive a single run through `servers.api`. Specify `assistant_id="takeover"`
+and `input={"message": "hello"}`. Use the default three-second owner timeout
+to exercise late timeout handling. Use 60 seconds to let A try to continue.
+
+1. Call `await servers.take_over(path)` with `/threads/{thread_id}/runs/{run_id}`.
+   This checks the first committed result, waits for A inside step two,
+   verifies A's PostgreSQL claim, pauses A and verifies B owns the same run
+   inside step two. Pass `checkpoint=False` for exit durability or
+   `crash=True` for a hard crash.
+2. For the checkpoint regression, call `servers.release_replacement()`,
+   join B and capture the state before calling `await servers.resume_owner()`.
+   The latter waits for A's node to exit and a separate stateless probe to
+   execute in A's freed worker slot. Compare the snapshots after it returns.
+3. For streaming, attach observers before takeover. Use `servers.redis` and
+   `servers.prefix` to inspect live and replay data for the run. Resume A
+   while B is gated, then release B. The graph emits `started_by` and
+   `finished_by` process IDs matching `servers.owner.pid` or
+   `servers.replacement.pid`. Filter observations by run ID to exclude probes.
+
+The older `test_multi_instance.py` and `test_stress.py` scripts use the separate
+Docker Compose setup described in their module docstrings.
