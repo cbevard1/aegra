@@ -10,6 +10,7 @@ Architecture:
 import asyncio
 import copy
 import importlib.util
+import inspect
 import json
 import sys
 from collections.abc import AsyncIterator, Callable
@@ -135,11 +136,8 @@ def _bind_persistence(
             raise RuntimeError(f"Graph '{graph_id}' did not retain the worker checkpointer on a fresh copy")
         # A custom resolver can ignore the injected saver or change it between a
         # preflight check and invocation. Require LangGraph's own selection path.
-        if (
-            type(bound)._defaults is not Pregel._defaults
-            or type(bound)._resolve_checkpointer is not Pregel._resolve_checkpointer
-            or type(bound)._apply_checkpointer_allowlist is not Pregel._apply_checkpointer_allowlist
-        ):
+        hooks = ("_defaults", "_resolve_checkpointer", "_apply_checkpointer_allowlist")
+        if any(inspect.getattr_static(bound, hook) is not getattr(Pregel, hook) for hook in hooks):
             raise RuntimeError(f"Graph '{graph_id}' overrides worker checkpointer selection")
         # LangGraph gives a parent graph's configurable override precedence over
         # graph.checkpointer. Root shorthand is also folded into configurable.

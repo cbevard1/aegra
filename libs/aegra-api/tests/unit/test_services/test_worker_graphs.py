@@ -2,7 +2,7 @@
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Self
 
 import pytest
 from langchain_core.runnables import RunnableConfig
@@ -43,7 +43,8 @@ def service(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @pytest.mark.parametrize(
-    "problem", ["copy_failure", "ignored_update", "bound_saver", "root_override", "custom_resolver"]
+    "problem",
+    ["copy_failure", "ignored_update", "bound_saver", "root_override", "custom_resolver", "instance_resolver"],
 )
 async def test_unsafe_worker_graph_never_runs_a_node(
     service: LangGraphService, problem: str, monkeypatch: pytest.MonkeyPatch
@@ -74,6 +75,15 @@ async def test_unsafe_worker_graph_never_runs_a_node(
         graph = graph.with_config(configurable={"__pregel_checkpointer": InMemorySaver()})
     elif problem == "root_override":
         graph = graph.with_config(__pregel_checkpointer=InMemorySaver())
+    elif problem == "instance_resolver":
+
+        class CustomCopy(CompiledStateGraph):
+            def copy(self, update: dict[str, Any] | None = None) -> Self:
+                copied = super().copy(update)
+                monkeypatch.setattr(copied, "_resolve_checkpointer", lambda config: InMemorySaver())
+                return copied
+
+        graph = CustomCopy(**vars(graph))
     else:
 
         class CustomGraph(CompiledStateGraph):
