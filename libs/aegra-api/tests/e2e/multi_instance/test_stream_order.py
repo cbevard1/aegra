@@ -23,8 +23,6 @@ from aegra_api.core.redis_manager import redis_manager
 from aegra_api.services.lease_reaper import LeaseReaper
 from aegra_api.services.redis_broker import RedisBrokerManager
 from aegra_api.services.run_completion import notify_run_completed
-from aegra_api.services.run_status import finalize_run
-from aegra_api.services.worker_executor import WorkerExecutor
 from aegra_api.settings import settings
 
 pytestmark = [pytest.mark.e2e, pytest.mark.prod_only]
@@ -119,7 +117,7 @@ async def test_pool_exhaustion_skips_only_the_unverified_token(stream: Stream, m
             for _ in range(pool.max_size):
                 await connections.enter_async_context(pool.connection())
             with monkeypatch.context() as patch, capture_logs() as logs:
-                patch.setattr("aegra_api.services.redis_broker.REDIS_OPERATION_TIMEOUT_SECONDS", 0.1)
+                patch.setattr("aegra_api.services.redis_broker._PUBLICATION_TIMEOUT_SECONDS", 0.1)
                 async with asyncio.timeout(2):
                     await stream.token(stream.attempt, "unverified")
             assert any(log.get("stage") == "claim_check" and log["log_level"] == "warning" for log in logs)
@@ -393,32 +391,3 @@ async def test_live_only_output_and_bounded_replay_keep_their_cursors(
         (f"{run_id}_event_3", ("messages", "three")),
     ]
     assert await stream.broker.get_event_sequence(run_id) == 4
-
-
-async def test_unresponsive_redis_allows_postgres_completion_and_join(
-    stream: Stream, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    async def blocked(*args: Any, **kwargs: Any) -> None:
-        await asyncio.Event().wait()
-
-    monkeypatch.setattr(orm, "async_session_maker", None)
-    monkeypatch.setattr(stream.redis, "execute_command", blocked)
-    for module in ("redis_broker", "run_completion", "worker_executor"):
-        monkeypatch.setattr(f"aegra_api.services.{module}.REDIS_OPERATION_TIMEOUT_SECONDS", 0.05)
-
-    run_id = stream.attempt.run_id
-    async with asyncio.timeout(2):
-        await stream.token(stream.attempt, "unavailable")
-        assert await finalize_run(
-            run_id,
-            stream.thread_id,
-            user_id="owner",
-            status="success",
-            thread_status="idle",
-            webhook_job=None,
-            attempt=stream.attempt,
-        )
-        await notify_run_completed(run_id, "success")
-        await WorkerExecutor().wait_for_completion(run_id)
-    row = await stream.db.execute("SELECT status, claimed_by FROM runs WHERE run_id=%s", (run_id,))
-    assert await row.fetchone() == ("success", None)

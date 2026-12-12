@@ -14,11 +14,6 @@ from aegra_api.settings import settings
 logger = structlog.get_logger(__name__)
 
 
-# A TCP connection can stay open while Redis is paused. Never let a best-effort
-# notification or queue probe block PostgreSQL recovery indefinitely.
-REDIS_OPERATION_TIMEOUT_SECONDS = 5.0
-
-
 class RedisManager:
     """Manages Redis connection pool lifecycle.
 

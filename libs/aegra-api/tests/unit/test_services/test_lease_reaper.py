@@ -156,10 +156,11 @@ class TestReenqueue:
         mock_client = AsyncMock()
 
         with (
-            patch("aegra_api.services.lease_reaper.redis_manager.get_client", return_value=mock_client),
+            patch("aegra_api.services.lease_reaper.redis_manager") as mock_rm,
             patch("aegra_api.services.lease_reaper.settings") as mock_settings,
         ):
             mock_settings.worker.WORKER_QUEUE_KEY = "aegra:jobs"
+            mock_rm.get_client.return_value = mock_client
 
             pushed = await LeaseReaper._reenqueue(["run-1", "run-2"])
 
@@ -187,10 +188,11 @@ class TestReenqueue:
         mock_client.rpush = AsyncMock(side_effect=[1, RedisError("connection reset")])
 
         with (
-            patch("aegra_api.services.lease_reaper.redis_manager.get_client", return_value=mock_client),
+            patch("aegra_api.services.lease_reaper.redis_manager") as mock_rm,
             patch("aegra_api.services.lease_reaper.settings") as mock_settings,
         ):
             mock_settings.worker.WORKER_QUEUE_KEY = "aegra:jobs"
+            mock_rm.get_client.return_value = mock_client
 
             pushed = await LeaseReaper._reenqueue(["run-1", "run-2", "run-3"])
 
@@ -201,10 +203,11 @@ class TestReenqueue:
         mock_client = AsyncMock()
 
         with (
-            patch("aegra_api.services.lease_reaper.redis_manager.get_client", return_value=mock_client),
+            patch("aegra_api.services.lease_reaper.redis_manager") as mock_rm,
             patch("aegra_api.services.lease_reaper.settings") as mock_settings,
         ):
             mock_settings.worker.WORKER_QUEUE_KEY = "aegra:jobs"
+            mock_rm.get_client.return_value = mock_client
 
             pushed = await LeaseReaper._reenqueue([])
 
@@ -219,10 +222,11 @@ class TestMissingFromQueue:
         mock_client.lrange = AsyncMock(return_value=["run-1", "run-9"])
 
         with (
-            patch("aegra_api.services.lease_reaper.redis_manager.get_client", return_value=mock_client),
+            patch("aegra_api.services.lease_reaper.redis_manager") as mock_rm,
             patch("aegra_api.services.lease_reaper.settings") as mock_settings,
         ):
             mock_settings.worker.WORKER_QUEUE_KEY = "aegra:jobs"
+            mock_rm.get_client.return_value = mock_client
 
             missing = await LeaseReaper._missing_from_queue(["run-1", "run-2"])
 
@@ -234,7 +238,9 @@ class TestMissingFromQueue:
         mock_client = AsyncMock()
         mock_client.lrange = AsyncMock(side_effect=RedisError("connection reset"))
 
-        with patch("aegra_api.services.lease_reaper.redis_manager.get_client", return_value=mock_client):
+        with patch("aegra_api.services.lease_reaper.redis_manager") as mock_rm:
+            mock_rm.get_client.return_value = mock_client
+
             missing = await LeaseReaper._missing_from_queue(["run-1"])
 
         assert missing == []
@@ -424,8 +430,9 @@ async def _sweep(queue: _FakeQueue, stuck: list[str], *, sweeps: int, replicas: 
     reapers = [LeaseReaper() for _ in range(replicas)]
     with (
         patch.object(LeaseReaper, "_find_recoverable", new_callable=AsyncMock, return_value=([], stuck)),
-        patch("aegra_api.services.lease_reaper.redis_manager.get_client", return_value=queue),
+        patch("aegra_api.services.lease_reaper.redis_manager") as mock_rm,
     ):
+        mock_rm.get_client.return_value = queue
         for _ in range(sweeps):
             for reaper in reapers:
                 await reaper._reap()

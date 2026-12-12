@@ -330,7 +330,7 @@ class TestRedisRunBroker:
     async def test_publication_deadline_bounds_blocked_completion(self, monkeypatch: pytest.MonkeyPatch) -> None:
         manager = RedisBrokerManager()
         redis = RedisManager()
-        monkeypatch.setattr("aegra_api.services.redis_broker.REDIS_OPERATION_TIMEOUT_SECONDS", 0.01)
+        monkeypatch.setattr("aegra_api.services.redis_broker._PUBLICATION_TIMEOUT_SECONDS", 0.01)
         monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_URL", "redis://localhost:1/0")
         monkeypatch.setattr(Redis, "ping", AsyncMock())
         monkeypatch.setattr("aegra_api.services.redis_broker.redis_manager", redis)
