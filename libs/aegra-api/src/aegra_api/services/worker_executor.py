@@ -14,7 +14,9 @@ import contextvars
 import os
 import re
 import socket
+from collections.abc import Awaitable
 from datetime import UTC, datetime, timedelta
+from typing import cast
 
 import structlog
 from asgi_correlation_id import correlation_id
@@ -30,6 +32,7 @@ from aegra_api.core.redis_manager import REDIS_OPERATION_TIMEOUT_SECONDS, redis_
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.span_enrichment import merge_run_metadata, prepare_run_otel_trace, set_trace_context
 from aegra_api.services.base_executor import BaseExecutor
+from aegra_api.services.lease_reaper import requeue_runs
 from aegra_api.services.run_completion import notify_run_completed
 from aegra_api.services.run_executor import (
     _TIMEOUT_ERROR,
@@ -99,7 +102,8 @@ class WorkerExecutor(BaseExecutor):
 
     async def submit(self, job: RunJob) -> None:
         client = redis_manager.get_client()
-        await client.rpush(settings.worker.WORKER_QUEUE_KEY, job.identity.run_id)  # type: ignore[arg-type]
+        # redis-py shares list command signatures between sync and async clients.
+        await cast(Awaitable[int], client.rpush(settings.worker.WORKER_QUEUE_KEY, job.identity.run_id))
         logger.info(
             "Enqueued run_id to job queue",
             run_id=job.identity.run_id,
@@ -325,9 +329,8 @@ class WorkerExecutor(BaseExecutor):
         the block may have popped a run whose reply never arrived."""
         try:
             client = redis_manager.get_blocking_client()
-            result = await client.blpop(  # type: ignore[arg-type]
-                settings.worker.WORKER_QUEUE_KEY, timeout=settings.worker.BLPOP_TIMEOUT_SECONDS
-            )
+            response = client.blpop(settings.worker.WORKER_QUEUE_KEY, timeout=settings.worker.BLPOP_TIMEOUT_SECONDS)
+            result = await cast(Awaitable[list[str] | None], response)
             if result is None:
                 return None
             return result[1]
@@ -534,20 +537,7 @@ async def _requeue_drained_runs(attempts: list[RunAttempt]) -> None:
         return
 
     logger.info("Requeueing drained runs for another instance", count=len(reset_ids), run_ids=reset_ids)
-    pushed = 0
-    try:
-        client = redis_manager.get_client()
-        async with asyncio.timeout(REDIS_OPERATION_TIMEOUT_SECONDS):
-            for run_id in reset_ids:
-                await client.rpush(settings.worker.WORKER_QUEUE_KEY, run_id)  # type: ignore[arg-type]
-                pushed += 1
-    except (RedisError, TimeoutError):
-        # Rows are already pending + unclaimed: the stuck-pending reaper or the
-        # Postgres poll fallback on a surviving instance picks them up.
-        logger.warning(
-            "Redis unavailable during drain requeue, reaper will recover",
-            run_ids=reset_ids[pushed:],
-        )
+    await requeue_runs(reset_ids)
 
 
 async def _renew_lease(attempt: RunAttempt, duration: float) -> bool:

@@ -7,7 +7,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from aegra_api.models import Run
+from aegra_api.models import Run, User
+from aegra_api.models.run_job import RunIdentity, RunJob
 from aegra_api.services.broker import BrokerManager
 from aegra_api.services.streaming_service import StreamingService
 
@@ -20,7 +21,11 @@ class TestStreamingService:
         manager = BrokerManager()
         service = StreamingService()
         with patch("aegra_api.services.streaming_service.broker_manager", manager):
-            await service.put_to_broker("run", ("values", {"a": 1}), attempt=None, thread_id="thread", user_id="user")
+            job = RunJob(
+                identity=RunIdentity(run_id="run", thread_id="thread", graph_id="graph"), user=User(identity="user")
+            )
+            publish = service.publisher(job, attempt=None)
+            await publish(("values", {"a": 1}))
             await service.signal_run_cancelled("run")
             await service.signal_run_cancelled("run")
         broker = manager.get_or_create_broker("run")

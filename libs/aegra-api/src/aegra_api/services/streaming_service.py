@@ -1,7 +1,8 @@
 """Streaming service for orchestrating SSE streaming."""
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from functools import partial
 from typing import Any
 
 import structlog
@@ -9,6 +10,7 @@ import structlog
 from aegra_api.core.active_runs import RunAttempt
 from aegra_api.core.sse import create_error_event
 from aegra_api.models import Run
+from aegra_api.models.run_job import RunJob
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.event_converter import EventConverter
 from aegra_api.utils import extract_event_sequence
@@ -26,16 +28,15 @@ class StreamingService:
     def __init__(self) -> None:
         self.event_converter = EventConverter()
 
-    async def put_to_broker(
-        self,
-        run_id: str,
-        raw_event: tuple[str, Any],
-        *,
-        attempt: RunAttempt | None,
-        thread_id: str,
-        user_id: str,
-    ) -> None:
-        await broker_manager.publish(run_id, raw_event, attempt=attempt, thread_id=thread_id, user_id=user_id)
+    def publisher(self, job: RunJob, *, attempt: RunAttempt | None) -> Callable[[tuple[str, Any]], Awaitable[None]]:
+        """Bind the run identity once. The broker still checks each event's authority."""
+        return partial(
+            broker_manager.publish,
+            job.identity.run_id,
+            attempt=attempt,
+            thread_id=job.identity.thread_id,
+            user_id=job.user.identity,
+        )
 
     async def signal_run_cancelled(self, run_id: str) -> None:
         await broker_manager.finish(run_id, "interrupted")

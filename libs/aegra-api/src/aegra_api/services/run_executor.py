@@ -219,7 +219,7 @@ async def _stream_legacy(
     attempt: RunAttempt | None = None,
 ) -> None:
     """Stream via the v1 producer (legacy SSE endpoints)."""
-    run_id = job.identity.run_id
+    publish = streaming_service.publisher(job, attempt=attempt)
     async for event_type, event_data in stream_graph_events(
         graph=graph,
         input_data=execution_input,
@@ -231,13 +231,7 @@ async def _stream_legacy(
         on_checkpoint=lambda _: None,
         on_task_result=lambda _: None,
     ):
-        await streaming_service.put_to_broker(
-            run_id,
-            (event_type, event_data),
-            attempt=attempt,
-            thread_id=job.identity.thread_id,
-            user_id=job.user.identity,
-        )
+        await publish((event_type, event_data))
 
         if isinstance(event_data, dict) and "__interrupt__" in event_data:
             result.has_interrupt = True
@@ -262,7 +256,7 @@ async def _stream_native_v2(
     Interrupts ride on a ``values`` event's ``params.interrupts``; the final
     state is the last ``values`` event's ``params.data``.
     """
-    run_id = job.identity.run_id
+    publish = streaming_service.publisher(job, attempt=attempt)
     async for method, event in stream_native_v3_events(
         graph=graph,
         input_data=execution_input,
@@ -270,9 +264,7 @@ async def _stream_native_v2(
         context=job.execution.context,
         durability=job.execution.durability,
     ):
-        await streaming_service.put_to_broker(
-            run_id, (method, event), attempt=attempt, thread_id=job.identity.thread_id, user_id=job.user.identity
-        )
+        await publish((method, event))
 
         params = event.get("params", {})
         data = params.get("data")

@@ -3,6 +3,7 @@
 import asyncio
 
 import structlog
+from redis import RedisError
 
 from aegra_api.core.redis_manager import REDIS_OPERATION_TIMEOUT_SECONDS, redis_manager
 from aegra_api.services.broker import broker_manager
@@ -21,16 +22,12 @@ async def notify_run_completed(run_id: str, status: str, *, error_type: str | No
         elif status == "interrupted":
             await streaming_service.signal_run_cancelled(run_id)
         else:
-            await _signal_end_event(run_id, status)
-    except Exception:
-        logger.warning("Terminal event failed after database commit", run_id=run_id, exc_info=True)
+            await broker_manager.finish(run_id, status)
+    except (RedisError, OSError) as exc:
+        logger.warning("Terminal event failed after database commit", run_id=run_id, error_type=type(exc).__name__)
     finally:
         await streaming_service.cleanup_run(run_id)
         await _signal_run_done(run_id)
-
-
-async def _signal_end_event(run_id: str, status: str) -> None:
-    await broker_manager.finish(run_id, status)
 
 
 # ------------------------------------------------------------------
@@ -49,8 +46,12 @@ async def _signal_run_done(run_id: str) -> None:
     """
     try:
         client = redis_manager.get_client()
+    except RuntimeError:
+        logger.debug("Redis not initialized for completion signal", run_id=run_id)
+        return
+    try:
         done_key = f"{settings.redis.REDIS_CHANNEL_PREFIX}done:{run_id}"
         async with asyncio.timeout(REDIS_OPERATION_TIMEOUT_SECONDS):
             await client.set(done_key, "1", ex=_DONE_KEY_TTL_SECONDS)
-    except Exception:
-        logger.debug("Redis done-key set failed (non-critical)", run_id=run_id)
+    except (RedisError, OSError) as exc:
+        logger.debug("Redis done-key set failed", run_id=run_id, error_type=type(exc).__name__)

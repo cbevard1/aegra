@@ -7,6 +7,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from redis import ConnectionError as RedisConnectionError
 
 from aegra_api.core.active_runs import RunAttempt, executing_runs
 from aegra_api.models.auth import User
@@ -15,7 +16,7 @@ from aegra_api.models.runs import Durability
 from aegra_api.services import run_executor as run_executor_module
 from aegra_api.services import webhook_delivery
 from aegra_api.services.broker import BrokerManager
-from aegra_api.services.run_completion import _signal_end_event, _signal_run_done
+from aegra_api.services.run_completion import _signal_run_done, notify_run_completed
 from aegra_api.services.run_executor import (
     _GraphResult,
     _stream_legacy,
@@ -63,7 +64,7 @@ class TestExecuteRunSuccess:
             patch("aegra_api.services.run_executor.finalize_run", mock_finalize),
             patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
             patch("aegra_api.services.run_executor.stream_graph_events", return_value=_empty_async_gen()),
-            patch("aegra_api.services.run_completion._signal_end_event", new_callable=AsyncMock) as mock_signal_end,
+            patch("aegra_api.services.run_completion.broker_manager.finish", new_callable=AsyncMock) as mock_signal_end,
             patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock),
             patch("aegra_api.services.run_executor.with_auth_ctx") as mock_auth,
             patch("aegra_api.services.run_executor.flush_otel_spans"),
@@ -212,7 +213,7 @@ class TestStreamNativeV2InterruptDetection:
             patch.object(run_executor_module, "stream_native_v3_events", _v3_stream(*events)),
             patch.object(run_executor_module, "streaming_service") as ss,
         ):
-            ss.put_to_broker = AsyncMock()
+            ss.publisher.return_value = AsyncMock()
             await _stream_native_v2(_make_job(), MagicMock(), {"msg": "x"}, {}, result)
         return result.has_interrupt
 
@@ -243,7 +244,7 @@ class TestStreamNativeV2Output:
             patch.object(run_executor_module, "stream_native_v3_events", _v3_stream(*events)),
             patch.object(run_executor_module, "streaming_service") as ss,
         ):
-            ss.put_to_broker = AsyncMock()
+            ss.publisher.return_value = AsyncMock()
             await _stream_native_v2(_make_job(), MagicMock(), 6, {}, result)
         return result
 
@@ -313,11 +314,15 @@ class TestSignalEndEvent:
     @pytest.mark.parametrize("count", [0, 4])
     async def test_closes_stream_once_with_or_without_previous_output(self, count: int) -> None:
         manager = BrokerManager()
-        with patch("aegra_api.services.run_completion.broker_manager", manager):
+        with (
+            patch("aegra_api.services.run_completion.broker_manager", manager),
+            patch("aegra_api.services.streaming_service.broker_manager", manager),
+            patch("aegra_api.services.run_completion._signal_run_done"),
+        ):
             for value in range(count):
                 await manager.publish("run-1", ("values", value), attempt=None, thread_id="thread", user_id="user")
-            await _signal_end_event("run-1", "success")
-            await _signal_end_event("run-1", "error")
+            await notify_run_completed("run-1", "success")
+            await notify_run_completed("run-1", "error")
 
         broker = manager.get_or_create_broker("run-1")
         replay = await broker.replay(None)
@@ -327,6 +332,22 @@ class TestSignalEndEvent:
 
 
 class TestSignalRunDone:
+    @pytest.mark.parametrize("broken", ["publish", "done"])
+    async def test_programming_errors_surface_after_terminal_cleanup(self, broken: str) -> None:
+        client = AsyncMock()
+        with (
+            patch("aegra_api.services.run_completion.broker_manager.finish") as finish,
+            patch("aegra_api.services.run_completion.redis_manager.get_client", return_value=client),
+            patch("aegra_api.services.run_completion.streaming_service.cleanup_run") as cleanup,
+        ):
+            operation = finish if broken == "publish" else client.set
+            operation.side_effect = TypeError("unexpected payload")
+            with pytest.raises(TypeError, match="unexpected payload"):
+                await notify_run_completed("run-1", "success")
+
+        cleanup.assert_awaited_once_with("run-1")
+        client.set.assert_awaited_once()
+
     @pytest.mark.asyncio
     async def test_sets_redis_key(self) -> None:
         mock_client = AsyncMock()
@@ -361,7 +382,7 @@ class TestSignalRunDone:
     @pytest.mark.asyncio
     async def test_logs_debug_on_redis_failure(self) -> None:
         with patch("aegra_api.services.run_completion.redis_manager") as mock_rm:
-            mock_rm.get_client.side_effect = Exception("connection refused")
+            mock_rm.get_client.return_value.set = AsyncMock(side_effect=RedisConnectionError("connection refused"))
 
             # Should not raise
             await _signal_run_done("run-1")
@@ -387,7 +408,7 @@ class TestOtelFlushOnRunCompletion:
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
             patch("aegra_api.services.run_executor.stream_graph_events", return_value=_empty_async_gen()),
-            patch("aegra_api.services.run_completion._signal_end_event", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion.broker_manager.finish", new_callable=AsyncMock),
             patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock) as mock_signal_done,
             patch("aegra_api.services.run_executor.with_auth_ctx") as mock_auth,
             patch("aegra_api.services.run_executor.flush_otel_spans") as mock_flush,
@@ -497,7 +518,7 @@ class TestOtelFlushOnRunCompletion:
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_completion._signal_end_event", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion.broker_manager.finish", new_callable=AsyncMock),
             patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock) as mock_signal_done,
             patch(
                 "aegra_api.services.run_executor._stream_graph",
@@ -520,7 +541,7 @@ class TestOtelFlushOnRunCompletion:
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_completion._signal_end_event", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion.broker_manager.finish", new_callable=AsyncMock),
             patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock) as mock_signal_done,
             patch(
                 "aegra_api.services.run_executor._stream_graph",
@@ -555,7 +576,7 @@ class TestOtelFlushOnRunCompletion:
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
             patch("aegra_api.services.run_executor.stream_graph_events", return_value=_empty_async_gen()),
-            patch("aegra_api.services.run_completion._signal_end_event", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion.broker_manager.finish", new_callable=AsyncMock),
             patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock),
             patch("aegra_api.services.run_executor.with_auth_ctx") as mock_auth,
             patch("aegra_api.services.run_executor.flush_otel_spans", return_value=False),
@@ -731,7 +752,7 @@ class TestTerminalStateRaces:
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor._stream_graph", new_callable=AsyncMock, return_value=graph_result),
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock, return_value=False),
-            patch("aegra_api.services.run_completion._signal_end_event", new_callable=AsyncMock) as mock_signal_end,
+            patch("aegra_api.services.run_completion.broker_manager.finish", new_callable=AsyncMock) as mock_signal_end,
             patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
             patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock) as mock_done,
             patch("aegra_api.services.run_executor.flush_otel_spans"),
@@ -798,7 +819,7 @@ class TestExecuteRunWebhook:
             patch("aegra_api.services.run_executor.start_run", start or AsyncMock(return_value=True)),
             patch("aegra_api.services.run_executor._stream_graph", stream),
             patch("aegra_api.services.run_executor.finalize_run", finalize),
-            patch("aegra_api.services.run_completion._signal_end_event", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion.broker_manager.finish", new_callable=AsyncMock),
             patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
             patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock),
             patch.object(webhook_delivery, "notify_run_finished") as mock_notify,
@@ -995,7 +1016,7 @@ class TestStreamGraphResult:
         ):
             mock_auth.return_value.__aenter__ = AsyncMock(return_value=None)
             mock_auth.return_value.__aexit__ = AsyncMock(return_value=False)
-            ss.put_to_broker = AsyncMock()
+            ss.publisher.return_value = AsyncMock()
             if error is None:
                 await run_executor_module._stream_graph(job, result)
             else:

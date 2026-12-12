@@ -8,7 +8,9 @@ re-enqueues only retryable run IDs.
 
 import asyncio
 import contextlib
+from collections.abc import Awaitable
 from datetime import UTC, datetime, timedelta
+from typing import cast
 
 import structlog
 from redis import RedisError
@@ -77,7 +79,7 @@ class LeaseReaper:
             if exhausted:
                 REAPER_RECOVERED_RUNS.labels(outcome="crashed_exhausted").inc(len(exhausted))
             if retryable:
-                pushed = await self._reenqueue(retryable)
+                pushed = await requeue_runs(retryable)
                 REAPER_RECOVERED_RUNS.labels(outcome="crashed_retried").inc(len(pushed))
 
         lost: list[str] = []
@@ -85,7 +87,7 @@ class LeaseReaper:
             lost = await self._missing_from_queue(stuck_pending)
             if lost:
                 logger.warning("Re-enqueueing stuck pending runs", count=len(lost), run_ids=lost)
-                pushed = await self._reenqueue(lost)
+                pushed = await requeue_runs(lost)
                 REAPER_RECOVERED_RUNS.labels(outcome="stuck_pending").inc(len(pushed))
 
         logger.info(
@@ -233,31 +235,33 @@ class LeaseReaper:
         try:
             client = redis_manager.get_client()
             async with asyncio.timeout(REDIS_OPERATION_TIMEOUT_SECONDS):
-                queued = set(await client.lrange(settings.worker.WORKER_QUEUE_KEY, 0, -1))  # type: ignore[invalid-await]
+                # redis-py shares list command signatures between sync and async clients.
+                response = client.lrange(settings.worker.WORKER_QUEUE_KEY, 0, -1)
+                queued = set(await cast(Awaitable[list[str]], response))
         except (RedisError, TimeoutError):
             # Nothing can be pushed either; workers fall back to the Postgres poll.
             logger.warning("Redis unavailable; cannot check stuck pending runs against the queue", run_ids=run_ids)
             return []
         return [run_id for run_id in run_ids if run_id not in queued]
 
-    @staticmethod
-    async def _reenqueue(run_ids: list[str]) -> list[str]:
-        """Push run_ids to the worker queue. Returns only the IDs confirmed pushed."""
-        queue_key = settings.worker.WORKER_QUEUE_KEY
-        pushed: list[str] = []
-        try:
-            client = redis_manager.get_client()
-            async with asyncio.timeout(REDIS_OPERATION_TIMEOUT_SECONDS):
-                for run_id in run_ids:
-                    await client.rpush(queue_key, run_id)  # type: ignore[arg-type]
-                    pushed.append(run_id)
-                    logger.info("Re-enqueued recovered run", run_id=run_id)
-        except (RedisError, TimeoutError):
-            logger.warning(
-                "Redis unavailable during re-enqueue; workers will pick up via Postgres poll",
-                run_ids=run_ids[len(pushed) :],
-            )
-        return pushed
+
+async def requeue_runs(run_ids: list[str]) -> list[str]:
+    """Push run_ids to the worker queue. Returns only the IDs confirmed pushed."""
+    queue_key = settings.worker.WORKER_QUEUE_KEY
+    pushed: list[str] = []
+    try:
+        client = redis_manager.get_client()
+        async with asyncio.timeout(REDIS_OPERATION_TIMEOUT_SECONDS):
+            for run_id in run_ids:
+                await cast(Awaitable[int], client.rpush(queue_key, run_id))
+                pushed.append(run_id)
+                logger.info("Re-enqueued recovered run", run_id=run_id)
+    except (RedisError, TimeoutError):
+        logger.warning(
+            "Redis unavailable during re-enqueue; workers will pick up via Postgres poll",
+            run_ids=run_ids[len(pushed) :],
+        )
+    return pushed
 
 
 lease_reaper = LeaseReaper()

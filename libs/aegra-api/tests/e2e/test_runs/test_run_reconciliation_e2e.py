@@ -401,7 +401,7 @@ async def test_same_worker_reclaims_run_without_restoring_previous_authority(lat
                 duplicate = RunAttempt(run_id, "worker")
                 assert await _acquire_and_load(duplicate) is None
                 with patch(
-                    "aegra_api.services.worker_executor.redis_manager.get_client", return_value=AsyncMock()
+                    "aegra_api.services.lease_reaper.redis_manager.get_client", return_value=AsyncMock()
                 ) as redis:
                     await _requeue_drained_runs([first, duplicate])
                     redis.return_value.rpush.assert_not_awaited()
