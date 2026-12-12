@@ -10,7 +10,7 @@ from redis import RedisError
 from aegra_api.models.auth import User
 from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, RunJob
 from aegra_api.observability.metrics import REAPER_RECOVERED_RUNS
-from aegra_api.services.lease_reaper import LeaseReaper, requeue_runs
+from aegra_api.services.lease_reaper import LeaseReaper
 
 
 def _recovered_count(outcome: str) -> float:
@@ -161,7 +161,7 @@ class TestReenqueue:
         ):
             mock_settings.worker.WORKER_QUEUE_KEY = "aegra:jobs"
 
-            pushed = await requeue_runs(["run-1", "run-2"])
+            pushed = await LeaseReaper._reenqueue(["run-1", "run-2"])
 
         assert mock_client.rpush.await_count == 2
         assert pushed == ["run-1", "run-2"]
@@ -176,7 +176,7 @@ class TestReenqueue:
             mock_rm.get_client.side_effect = RedisError("connection refused")
 
             # Should not raise
-            pushed = await requeue_runs(["run-1"])
+            pushed = await LeaseReaper._reenqueue(["run-1"])
 
         assert pushed == []
 
@@ -192,7 +192,7 @@ class TestReenqueue:
         ):
             mock_settings.worker.WORKER_QUEUE_KEY = "aegra:jobs"
 
-            pushed = await requeue_runs(["run-1", "run-2", "run-3"])
+            pushed = await LeaseReaper._reenqueue(["run-1", "run-2", "run-3"])
 
         assert pushed == ["run-1"]
 
@@ -206,7 +206,7 @@ class TestReenqueue:
         ):
             mock_settings.worker.WORKER_QUEUE_KEY = "aegra:jobs"
 
-            pushed = await requeue_runs([])
+            pushed = await LeaseReaper._reenqueue([])
 
         mock_client.rpush.assert_not_awaited()
         assert pushed == []
@@ -252,9 +252,7 @@ class TestReap:
             patch.object(
                 LeaseReaper, "_recover_crashed_runs", new_callable=AsyncMock, return_value=(["run-1"], ["run-2"])
             ) as mock_recover,
-            patch(
-                "aegra_api.services.lease_reaper.requeue_runs", new_callable=AsyncMock, return_value=["run-1"]
-            ) as mock_reenqueue,
+            patch.object(LeaseReaper, "_reenqueue", new_callable=AsyncMock, return_value=["run-1"]) as mock_reenqueue,
         ):
             await reaper._reap()
 
@@ -270,9 +268,7 @@ class TestReap:
             patch.object(LeaseReaper, "_find_recoverable", new_callable=AsyncMock, return_value=([], ["run-3"])),
             patch.object(LeaseReaper, "_missing_from_queue", new_callable=AsyncMock, return_value=["run-3"]),
             patch.object(LeaseReaper, "_recover_crashed_runs", new_callable=AsyncMock) as mock_recover,
-            patch(
-                "aegra_api.services.lease_reaper.requeue_runs", new_callable=AsyncMock, return_value=["run-3"]
-            ) as mock_reenqueue,
+            patch.object(LeaseReaper, "_reenqueue", new_callable=AsyncMock, return_value=["run-3"]) as mock_reenqueue,
         ):
             await reaper._reap()
 
@@ -286,7 +282,7 @@ class TestReap:
         with (
             patch.object(LeaseReaper, "_find_recoverable", new_callable=AsyncMock, return_value=([], [])),
             patch.object(LeaseReaper, "_recover_crashed_runs", new_callable=AsyncMock) as mock_recover,
-            patch("aegra_api.services.lease_reaper.requeue_runs", new_callable=AsyncMock) as mock_reenqueue,
+            patch.object(LeaseReaper, "_reenqueue", new_callable=AsyncMock) as mock_reenqueue,
         ):
             await reaper._reap()
 
@@ -309,7 +305,7 @@ class TestReapMetrics:
             patch.object(
                 LeaseReaper, "_recover_crashed_runs", new_callable=AsyncMock, return_value=(["run-1"], ["run-2"])
             ),
-            patch("aegra_api.services.lease_reaper.requeue_runs", new_callable=AsyncMock, return_value=["run-1"]),
+            patch.object(LeaseReaper, "_reenqueue", new_callable=AsyncMock, return_value=["run-1"]),
         ):
             await reaper._reap()
 
@@ -326,9 +322,7 @@ class TestReapMetrics:
                 LeaseReaper, "_find_recoverable", new_callable=AsyncMock, return_value=([], ["run-3", "run-4"])
             ),
             patch.object(LeaseReaper, "_missing_from_queue", new_callable=AsyncMock, return_value=["run-3", "run-4"]),
-            patch(
-                "aegra_api.services.lease_reaper.requeue_runs", new_callable=AsyncMock, return_value=["run-3", "run-4"]
-            ),
+            patch.object(LeaseReaper, "_reenqueue", new_callable=AsyncMock, return_value=["run-3", "run-4"]),
         ):
             await reaper._reap()
 
@@ -371,7 +365,7 @@ class TestReapMetrics:
         with (
             patch.object(LeaseReaper, "_find_recoverable", new_callable=AsyncMock, return_value=([], ["run-3"])),
             patch.object(LeaseReaper, "_missing_from_queue", new_callable=AsyncMock, return_value=["run-3"]),
-            patch("aegra_api.services.lease_reaper.requeue_runs", new_callable=AsyncMock, return_value=[]),
+            patch.object(LeaseReaper, "_reenqueue", new_callable=AsyncMock, return_value=[]),
         ):
             await reaper._reap()
 
@@ -390,7 +384,7 @@ class TestReapMetrics:
             patch.object(
                 LeaseReaper, "_recover_crashed_runs", new_callable=AsyncMock, return_value=(["run-1", "run-2"], [])
             ),
-            patch("aegra_api.services.lease_reaper.requeue_runs", new_callable=AsyncMock, return_value=["run-1"]),
+            patch.object(LeaseReaper, "_reenqueue", new_callable=AsyncMock, return_value=["run-1"]),
         ):
             await reaper._reap()
 

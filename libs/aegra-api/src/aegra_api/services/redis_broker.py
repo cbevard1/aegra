@@ -13,7 +13,7 @@ import contextlib
 import json
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable
-from typing import Any, cast
+from typing import Any
 from uuid import uuid4
 
 import psycopg
@@ -275,9 +275,7 @@ class RedisRunBroker(BaseRunBroker):
         try:
             client = redis_manager.get_client()
             async with asyncio.timeout(redis_manager.operation_timeout_seconds):
-                # redis-py shares LRANGE's signature between sync and async clients.
-                response = client.lrange(self._cache_key, 0, _REPLAY_MAX_EVENTS - 1)
-                raw_messages = await cast(Awaitable[list[str]], response)
+                raw_messages = await client.lrange(self._cache_key, 0, _REPLAY_MAX_EVENTS - 1)  # type: ignore[invalid-await]
         except (RedisError, TimeoutError) as e:
             logger.error(f"Redis replay failed for run {self.run_id}: {e}")
             return []

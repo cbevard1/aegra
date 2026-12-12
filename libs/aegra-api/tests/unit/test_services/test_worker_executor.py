@@ -1145,8 +1145,8 @@ class TestRequeueDrainedRuns:
 
         with (
             patch(f"{MODULE}._get_session_maker", return_value=_make_session_maker(session)),
-            patch("aegra_api.services.lease_reaper.redis_manager.get_client", return_value=mock_client),
-            patch("aegra_api.services.lease_reaper.settings") as mock_settings,
+            patch(f"{MODULE}.redis_manager.get_client", return_value=mock_client),
+            patch(f"{MODULE}.settings") as mock_settings,
         ):
             mock_settings.worker.WORKER_QUEUE_KEY = "aegra:jobs"
 
@@ -1176,9 +1176,9 @@ class TestRequeueDrainedRuns:
 
         with (
             patch(f"{MODULE}._get_session_maker", return_value=_make_session_maker(session)),
-            patch("aegra_api.services.lease_reaper.redis_manager.get_client", return_value=mock_client),
-            patch("aegra_api.services.lease_reaper.settings") as mock_settings,
-            patch("aegra_api.services.lease_reaper.logger.warning") as mock_warning,
+            patch(f"{MODULE}.redis_manager.get_client", return_value=mock_client),
+            patch(f"{MODULE}.settings") as mock_settings,
+            patch(f"{MODULE}.logger.warning") as mock_warning,
         ):
             mock_settings.worker.WORKER_QUEUE_KEY = "aegra:jobs"
 
@@ -1198,7 +1198,7 @@ class TestRequeueDrainedRuns:
 
         with (
             patch(f"{MODULE}._get_session_maker", return_value=_make_session_maker(session)),
-            patch("aegra_api.services.lease_reaper.redis_manager") as mock_redis,
+            patch(f"{MODULE}.redis_manager") as mock_redis,
         ):
             await _requeue_drained_runs([RunAttempt("run-1", "worker")])
 
