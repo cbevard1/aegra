@@ -539,6 +539,40 @@ class TestCleanupAfterBackgroundRun:
 
         mock_delete.assert_awaited_once_with(thread_id, user_id)
 
+    @pytest.mark.parametrize("status", ["pending", "running"])
+    async def test_cleanup_waits_past_timeout_for_the_replacement_then_deletes(self, status: str) -> None:
+        run = RunORM(run_id="run", thread_id="thread", user_id="user", status=status)
+        session = AsyncMock()
+        session.scalars.return_value = MagicMock()
+        session.scalars.return_value.all.side_effect = lambda: [] if run.status == "success" else [run]
+        session.scalar.return_value = ThreadORM(thread_id="thread", user_id="user")
+        maker = MagicMock()
+        maker.return_value.__aenter__.return_value = session
+        saver = AsyncMock()
+        timed_out = False
+
+        async def wait(run_id: str, *, timeout: float) -> None:
+            nonlocal timed_out
+            if not timed_out:
+                timed_out = True
+                raise TimeoutError
+            session.delete.assert_not_awaited()
+            saver.adelete_thread.assert_not_awaited()
+            run.status = "success"
+
+        with (
+            patch("aegra_api.services.run_cleanup._get_session_maker", return_value=maker),
+            patch("aegra_api.services.run_cleanup.db_manager.get_checkpointer", return_value=saver),
+            patch("aegra_api.services.run_cleanup.executor.wait_for_completion", side_effect=wait),
+            patch("aegra_api.settings.settings.redis.REDIS_BROKER_ENABLED", True),
+        ):
+            await _cleanup_after_background_run("run", "thread", "user")
+
+        assert run.status == "success"
+        saver.adelete_thread.assert_awaited_once_with("thread")
+        session.delete.assert_awaited_once_with(session.scalar.return_value)
+        session.commit.assert_awaited_once()
+
     @pytest.mark.asyncio
     async def test_deletes_thread_when_wait_times_out(self) -> None:
         """A run exceeding the wait cap still gets its ephemeral thread deleted."""

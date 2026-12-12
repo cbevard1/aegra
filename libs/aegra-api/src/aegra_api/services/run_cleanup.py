@@ -32,8 +32,8 @@ _background_cleanup_tasks: set[asyncio.Task[None]] = set()
 _CLEANUP_ERRORS: tuple[type[BaseException], ...] = (RedisError, SQLAlchemyError, OSError, PsycopgError)
 
 
-async def delete_thread_by_id(thread_id: str, user_id: str) -> None:
-    """Delete an ephemeral thread and cascade-delete its runs.
+async def delete_thread_by_id(thread_id: str, user_id: str) -> bool:
+    """Delete an ephemeral thread and its runs. Return False if a worker still needs it.
 
     Opens its own DB session so it can be called after the request session has
     been closed (e.g. in a finally block or background task).
@@ -49,7 +49,7 @@ async def delete_thread_by_id(thread_id: str, user_id: str) -> None:
         # A waiter can stop on timeout or shutdown while a worker is taking over.
         if active_runs_list and settings.redis.REDIS_BROKER_ENABLED:
             logger.info("Keeping ephemeral thread with an active run", thread_id=thread_id)
-            return
+            return False
 
         for run in active_runs_list:
             run_id = run.run_id
@@ -77,6 +77,7 @@ async def delete_thread_by_id(thread_id: str, user_id: str) -> None:
             await db_manager.get_checkpointer().adelete_thread(thread_id)
             await session.delete(thread)
             await session.commit()
+        return True
 
 
 async def cleanup_after_background_run(run_id: str, thread_id: str, user_id: str) -> None:
@@ -85,19 +86,26 @@ async def cleanup_after_background_run(run_id: str, thread_id: str, user_id: str
     executor.wait_for_completion works both in-process (dev) and cross-instance
     (prod with Redis workers).
     """
-    try:
-        await executor.wait_for_completion(run_id, timeout=3600.0)
-    except (asyncio.CancelledError, TimeoutError):
-        # Cancellation = shutdown; timeout = run exceeded 1h cap. Either way we
-        # still proceed to delete the thread below — no need to log.
-        pass
-    except _CLEANUP_ERRORS:
-        logger.exception("Error waiting for background run", run_id=run_id)
+    while True:
+        try:
+            await executor.wait_for_completion(run_id, timeout=3600.0)
+        except asyncio.CancelledError:
+            if settings.redis.REDIS_BROKER_ENABLED:
+                raise
+        except TimeoutError:
+            logger.info("Checking ephemeral thread after wait timeout", run_id=run_id)
+        except _CLEANUP_ERRORS:
+            logger.exception("Error waiting for background run", run_id=run_id)
 
-    try:
-        await delete_thread_by_id(thread_id, user_id)
-    except _CLEANUP_ERRORS:
-        logger.exception("Failed to delete ephemeral thread", thread_id=thread_id, run_id=run_id)
+        try:
+            if await delete_thread_by_id(thread_id, user_id):
+                return
+        except _CLEANUP_ERRORS:
+            logger.exception("Failed to delete ephemeral thread", thread_id=thread_id, run_id=run_id)
+            return
+
+        # Keep this waiter through a handoff. Avoid spinning on a stale done key.
+        await asyncio.sleep(1.0)
 
 
 def schedule_background_cleanup(run_id: str, thread_id: str, user_id: str) -> asyncio.Task[None]:

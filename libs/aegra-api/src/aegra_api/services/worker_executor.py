@@ -20,6 +20,8 @@ import structlog
 from asgi_correlation_id import correlation_id
 from redis import RedisError
 from sqlalchemy import and_, or_, select, tuple_, update
+from sqlalchemy.exc import DBAPIError, DisconnectionError, ProgrammingError
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
 from aegra_api.core.active_runs import RunAttempt, active_attempts, finish_before_cancel
 from aegra_api.core.orm import Run as RunORM
@@ -343,6 +345,11 @@ class WorkerExecutor(BaseExecutor):
             logger.debug("Lease not acquired or job missing, skipping", run_id=run_id, worker=worker_name)
             return
 
+        if attempt.lease_deadline is not None and asyncio.get_running_loop().time() >= attempt.lease_deadline:
+            attempt.lose_claim()
+            logger.warning("Lease elapsed during acquisition", run_id=run_id, worker=worker_name)
+            return
+
         _restore_trace_context(run_id, loaded.job, loaded.trace)
         logger.info(
             "Worker picked up run",
@@ -358,6 +365,15 @@ class WorkerExecutor(BaseExecutor):
             _heartbeat_loop(attempt),
             context=contextvars.copy_context(),
         )
+
+        def stop_on_heartbeat_failure(task: asyncio.Task[None]) -> None:
+            if not task.cancelled() and (error := task.exception()) is not None:
+                attempt.lose_claim()
+                logger.error(
+                    "Heartbeat stopped unexpectedly", run_id=run_id, worker=worker_name, error_type=type(error).__name__
+                )
+
+        heartbeat_task.add_done_callback(stop_on_heartbeat_failure)
 
         try:
             await job_task
@@ -443,9 +459,8 @@ class _LoadedRun:
 async def _acquire_and_load(attempt: RunAttempt) -> _LoadedRun | None:
     """Acquire lease and load job in a single DB session.
 
-    Combines the lease UPDATE + job SELECT into one session. If the row
-    is missing execution_params (data corruption / pre-migration row),
-    releases the claim and marks the run as errored.
+    If the row is missing execution_params (data corruption / pre-migration
+    row), release the claim and mark the run as errored.
     """
     run_id, worker_name = attempt.run_id, attempt.worker_name
     duration = settings.worker.LEASE_DURATION_SECONDS
@@ -461,17 +476,16 @@ async def _acquire_and_load(attempt: RunAttempt) -> _LoadedRun | None:
                 RunORM.claimed_by.is_(None),
             )
             .values(claimed_by=attempt.claim_id, lease_expires_at=lease_until, status="running")
+            .returning(RunORM)
         )
-        if result.rowcount == 0:  # type: ignore[union-attr]
+        run_orm = result.scalar_one_or_none()
+        if run_orm is None:
             await session.rollback()
             return None
 
-        run_orm = await session.scalar(select(RunORM).where(RunORM.run_id == run_id))
         await session.commit()
         attempt.lease_deadline = deadline
 
-    if run_orm is None:
-        return None
     if run_orm.execution_params is None:
         logger.warning("Missing execution_params after lease", run_id=run_id, worker=worker_name)
         if await finalize_run(
@@ -548,8 +562,9 @@ async def _renew_lease(attempt: RunAttempt, duration: float) -> bool:
                 RunORM.status == "running",
             )
             .values(lease_expires_at=expiry)
+            .returning(RunORM.run_id)
         )
-        if result.rowcount == 0:  # type: ignore[union-attr]
+        if result.scalar_one_or_none() is None:
             attempt.lose_claim()
             return False
         await session.commit()
@@ -563,8 +578,11 @@ async def _heartbeat_loop(attempt: RunAttempt) -> None:
     deadline = attempt.lease_deadline or loop.time() + duration
     retrying = False
     while not attempt.lost and not attempt.completed:
-        delay = min(interval, max(0, deadline - loop.time())) if retrying else interval
-        await asyncio.sleep(delay)
+        # Acquisition and renewal can consume most of the lease. Measure the
+        # heartbeat interval from when the database expiry was calculated.
+        now = loop.time()
+        due = min(deadline, now + interval) if retrying else deadline - duration + interval
+        await asyncio.sleep(max(0, due - now))
         if attempt.lost or attempt.completed:
             return
         now = loop.time()
@@ -584,9 +602,16 @@ async def _heartbeat_loop(attempt: RunAttempt) -> None:
                 return
             deadline = next_deadline
             retrying = False
-        except Exception:
+        except (OSError, DBAPIError, DisconnectionError, SQLAlchemyTimeoutError) as exc:
+            if isinstance(exc, ProgrammingError):
+                raise
             retrying = True
-            logger.warning("Heartbeat lease extension failed", run_id=attempt.run_id, worker=attempt.worker_name)
+            logger.warning(
+                "Heartbeat lease extension failed",
+                run_id=attempt.run_id,
+                worker=attempt.worker_name,
+                error_type=type(exc).__name__,
+            )
         finally:
             watchdog.cancel()
 

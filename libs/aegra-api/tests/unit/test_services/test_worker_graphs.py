@@ -42,7 +42,9 @@ def service(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> 
         clear_factory_registry("test")
 
 
-@pytest.mark.parametrize("problem", ["copy_failure", "ignored_update", "bound_saver", "root_override", "custom_resolver"])
+@pytest.mark.parametrize(
+    "problem", ["copy_failure", "ignored_update", "bound_saver", "root_override", "custom_resolver"]
+)
 async def test_unsafe_worker_graph_never_runs_a_node(
     service: LangGraphService, problem: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

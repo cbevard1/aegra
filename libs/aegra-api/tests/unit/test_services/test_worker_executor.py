@@ -122,8 +122,8 @@ class TestAcquireAndLoad:
     async def test_same_worker_reclaim_has_fresh_private_claim_id(self) -> None:
         run = _make_run_orm()
         session = AsyncMock()
-        session.execute.return_value = MagicMock(rowcount=1)
-        session.scalar.return_value = run
+        session.execute.return_value = MagicMock()
+        session.execute.return_value.scalar_one_or_none.return_value = run
         with patch(f"{MODULE}._get_session_maker", return_value=_make_session_maker(session)):
             first = await _acquire_and_load(RunAttempt(run.run_id, "worker-0"))
             second = await _acquire_and_load(RunAttempt(run.run_id, "worker-0"))
@@ -142,12 +142,8 @@ class TestAcquireAndLoad:
         run_orm = _make_run_orm()
         session = AsyncMock()
 
-        # First execute: UPDATE (lease acquisition)
-        update_result = MagicMock()
-        update_result.rowcount = 1
-        # Second call: scalar (SELECT run)
-        session.execute = AsyncMock(return_value=update_result)
-        session.scalar = AsyncMock(return_value=run_orm)
+        session.execute.return_value = MagicMock()
+        session.execute.return_value.scalar_one_or_none.return_value = run_orm
         session.commit = AsyncMock()
         maker = _make_session_maker(session)
 
@@ -164,7 +160,7 @@ class TestAcquireAndLoad:
     async def test_returns_none_when_lease_already_taken(self) -> None:
         session = AsyncMock()
         update_result = MagicMock()
-        update_result.rowcount = 0
+        update_result.scalar_one_or_none.return_value = None
         session.execute = AsyncMock(return_value=update_result)
         session.rollback = AsyncMock()
         maker = _make_session_maker(session)
@@ -181,10 +177,8 @@ class TestAcquireAndLoad:
         run_orm.execution_params = None
 
         session = AsyncMock()
-        update_result = MagicMock()
-        update_result.rowcount = 1
-        session.execute = AsyncMock(return_value=update_result)
-        session.scalar = AsyncMock(return_value=run_orm)
+        session.execute.return_value = MagicMock()
+        session.execute.return_value.scalar_one_or_none.return_value = run_orm
         session.commit = AsyncMock()
         maker = _make_session_maker(session)
 
@@ -207,11 +201,39 @@ class TestAcquireAndLoad:
 
 
 class TestHeartbeatLoop:
+    async def test_blocked_first_renewal_stops_at_the_deadline_left_by_slow_acquisition(self) -> None:
+        session = AsyncMock()
+
+        async def blocked(statement: object) -> None:
+            await asyncio.Event().wait()
+
+        session.execute.side_effect = blocked
+        attempt = RunAttempt("run", "worker")
+        attempt.job_task = asyncio.create_task(asyncio.sleep(60))
+        with (
+            patch(f"{MODULE}._get_session_maker", return_value=_make_session_maker(session)),
+            patch(f"{MODULE}.settings") as config,
+        ):
+            config.worker.HEARTBEAT_INTERVAL_SECONDS = 0.2
+            config.worker.LEASE_DURATION_SECONDS = 0.6
+            attempt.lease_deadline = asyncio.get_running_loop().time() + 0.05
+            heartbeat = asyncio.create_task(_heartbeat_loop(attempt))
+            try:
+                done, _ = await asyncio.wait({attempt.job_task}, timeout=0.15)
+                assert done == {attempt.job_task}
+                assert attempt.lost and attempt.job_task.cancelled()
+                session.execute.assert_awaited_once()
+            finally:
+                heartbeat.cancel()
+                attempt.job_task.cancel()
+                await asyncio.gather(heartbeat, attempt.job_task, return_exceptions=True)
+
     @pytest.mark.parametrize("failure", ["mismatch", "blocked", "outage"])
     async def test_stops_only_the_unconfirmed_attempt(self, failure: str) -> None:
         session = AsyncMock()
         if failure == "mismatch":
-            session.execute.return_value = MagicMock(rowcount=0)
+            session.execute.return_value = MagicMock()
+            session.execute.return_value.scalar_one_or_none.return_value = None
         elif failure == "blocked":
 
             async def blocked(statement: object) -> None:
@@ -248,7 +270,7 @@ class TestHeartbeatLoop:
 
     async def test_transient_failure_can_recover_within_the_confirmed_window(self) -> None:
         session = AsyncMock()
-        session.execute.side_effect = [OSError("unavailable"), MagicMock(rowcount=1)]
+        session.execute.side_effect = [OSError("unavailable"), MagicMock()]
         renewed = asyncio.Event()
         session.commit.side_effect = renewed.set
         attempt = RunAttempt("run", "worker")
@@ -269,7 +291,7 @@ class TestHeartbeatLoop:
     @pytest.mark.asyncio
     async def test_extends_lease_on_each_iteration(self) -> None:
         session = AsyncMock()
-        session.execute = AsyncMock()
+        session.execute = AsyncMock(return_value=MagicMock())
         session.commit = AsyncMock()
         maker = _make_session_maker(session)
 
@@ -300,7 +322,7 @@ class TestHeartbeatLoop:
     @pytest.mark.asyncio
     async def test_continues_loop_on_db_error(self) -> None:
         session = AsyncMock()
-        session.execute = AsyncMock(side_effect=Exception("DB connection lost"))
+        session.execute = AsyncMock(side_effect=OSError("DB connection lost"))
         maker = _make_session_maker(session)
 
         call_count = 0
@@ -961,6 +983,42 @@ class TestExecuteAndRelease:
 
 
 class TestExecuteWithLease:
+    async def test_acquisition_that_consumed_the_entire_lease_does_not_start_a_graph(self) -> None:
+        job = _make_run_job()
+        attempt = RunAttempt(job.identity.run_id, "worker")
+        attempt.lease_deadline = asyncio.get_running_loop().time() - 1
+        with (
+            patch(f"{MODULE}._acquire_and_load", return_value=_LoadedRun(job, {})),
+            patch(f"{MODULE}.execute_run") as execute,
+        ):
+            await WorkerExecutor()._execute_with_lease(attempt)
+
+        execute.assert_not_awaited()
+        assert attempt.lost
+
+    async def test_heartbeat_programming_error_stops_the_job_without_retry(self) -> None:
+        session = AsyncMock()
+        session.execute.side_effect = TypeError("invalid statement")
+        job = _make_run_job()
+        attempt = RunAttempt(job.identity.run_id, "worker")
+
+        async def running(job: RunJob, *, attempt: RunAttempt) -> None:
+            await asyncio.Event().wait()
+
+        with (
+            patch(f"{MODULE}._acquire_and_load", return_value=_LoadedRun(job, {})),
+            patch(f"{MODULE}._get_session_maker", return_value=_make_session_maker(session)),
+            patch(f"{MODULE}.settings") as config,
+            patch(f"{MODULE}.execute_run", side_effect=running),
+        ):
+            config.worker.HEARTBEAT_INTERVAL_SECONDS = 0.01
+            config.worker.LEASE_DURATION_SECONDS = 0.1
+            async with asyncio.timeout(0.5):
+                await WorkerExecutor()._execute_with_lease(attempt)
+
+        assert attempt.lost and attempt.job_task is not None and attempt.job_task.cancelled()
+        session.execute.assert_awaited_once()
+
     @pytest.mark.asyncio
     async def test_cancels_job_task_in_finally(self) -> None:
         """Regression: when _execute_with_lease is cancelled (e.g. by wait_for
