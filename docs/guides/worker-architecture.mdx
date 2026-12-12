@@ -251,10 +251,6 @@ The actor that commits the final state also reports the outcome, closes the stre
 A handoff leaves the stream open.
 The final transaction updates the thread only if no other run is active.
 
-For stateless runs with automatic cleanup, a wait timeout or stream error can end the response while the run is still pending or running.
-Aegra keeps the temporary thread and retries deletion in the background after the run finishes.
-This cleanup task runs in the API process and cannot survive its termination.
-
 **Rolling upgrades** use the existing schema and deployment settings.
 Older workers can still write without checking the unique claim.
 Full protection starts after all old workers have drained or stopped.

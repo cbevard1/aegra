@@ -442,30 +442,6 @@ class TestDeleteThreadById:
                 await _delete_thread_by_id(thread_id, user_id)
 
 
-@pytest.mark.parametrize("status", ["running", "pending"])
-async def test_ephemeral_cleanup_preserves_active_worker_during_recovery(status: str) -> None:
-    session = AsyncMock()
-    run = RunORM(run_id="run", thread_id="thread", user_id="user", status=status)
-    session.scalars.return_value = MagicMock()
-    session.scalars.return_value.all.return_value = [run]
-    maker = MagicMock()
-    maker.return_value.__aenter__.return_value = session
-    with (
-        patch("aegra_api.services.run_cleanup._get_session_maker", return_value=maker),
-        patch("aegra_api.services.run_cleanup.interrupt_run_before_delete") as stop,
-        patch("aegra_api.services.run_cleanup.schedule_background_cleanup") as schedule,
-        patch("aegra_api.services.run_cleanup.db_manager") as database,
-        patch("aegra_api.services.run_cleanup.streaming_service.cancel_run"),
-        patch("aegra_api.settings.settings.redis.REDIS_BROKER_ENABLED", True),
-    ):
-        database.get_checkpointer.return_value.adelete_thread = AsyncMock()
-        await _delete_thread_by_id("thread", "user")
-        schedule.assert_called_once_with("run", "thread", "user")
-        stop.assert_not_awaited()
-        database.get_checkpointer.return_value.adelete_thread.assert_not_awaited()
-        session.delete.assert_not_awaited()
-
-
 class TestCleanupAfterBackgroundRun:
     """Tests for the _cleanup_after_background_run helper."""
 
@@ -488,7 +464,10 @@ class TestCleanupAfterBackgroundRun:
 
         with (
             patch("aegra_api.services.run_cleanup.active_runs", {run_id: task}),
-            patch("aegra_api.services.run_cleanup._try_delete_thread", return_value=None) as mock_delete,
+            patch(
+                "aegra_api.services.run_cleanup.delete_thread_by_id",
+                new_callable=AsyncMock,
+            ) as mock_delete,
         ):
             await _cleanup_after_background_run(run_id, thread_id, user_id)
 
@@ -504,7 +483,10 @@ class TestCleanupAfterBackgroundRun:
 
         with (
             patch("aegra_api.services.run_cleanup.active_runs", {}),
-            patch("aegra_api.services.run_cleanup._try_delete_thread", return_value=None) as mock_delete,
+            patch(
+                "aegra_api.services.run_cleanup.delete_thread_by_id",
+                new_callable=AsyncMock,
+            ) as mock_delete,
         ):
             await _cleanup_after_background_run(run_id, thread_id, user_id)
 
@@ -525,7 +507,7 @@ class TestCleanupAfterBackgroundRun:
         with (
             patch("aegra_api.services.run_cleanup.active_runs", {}),
             patch(
-                "aegra_api.services.run_cleanup._try_delete_thread",
+                "aegra_api.services.run_cleanup.delete_thread_by_id",
                 new_callable=AsyncMock,
                 side_effect=PsycopgError("checkpoint backend down"),
             ) as mock_delete,
@@ -534,42 +516,6 @@ class TestCleanupAfterBackgroundRun:
             await _cleanup_after_background_run(run_id, thread_id, user_id)
 
         mock_delete.assert_awaited_once_with(thread_id, user_id)
-
-    @pytest.mark.parametrize("status", ["pending", "running"])
-    async def test_cleanup_waits_past_timeout_for_the_replacement_then_deletes(self, status: str) -> None:
-        run = RunORM(run_id="run", thread_id="thread", user_id="user", status=status)
-        session = AsyncMock()
-        session.scalars.return_value = MagicMock()
-        session.scalars.return_value.all.side_effect = lambda: [] if run.status == "success" else [run]
-        session.scalar.return_value = ThreadORM(thread_id="thread", user_id="user")
-        maker = MagicMock()
-        maker.return_value.__aenter__.return_value = session
-        saver = AsyncMock()
-        timed_out = False
-
-        async def wait(run_id: str, *, timeout: float) -> None:
-            nonlocal timed_out
-            if not timed_out:
-                timed_out = True
-                raise TimeoutError
-            session.delete.assert_not_awaited()
-            saver.adelete_thread.assert_not_awaited()
-            run.status = "success"
-
-        with (
-            patch("aegra_api.services.run_cleanup._get_session_maker", return_value=maker),
-            patch("aegra_api.services.run_cleanup.db_manager.get_checkpointer", return_value=saver),
-            patch("aegra_api.services.run_cleanup.executor.wait_for_completion", side_effect=wait),
-            patch("aegra_api.services.run_cleanup.schedule_background_cleanup") as schedule,
-            patch("aegra_api.settings.settings.redis.REDIS_BROKER_ENABLED", True),
-        ):
-            await _cleanup_after_background_run("run", "thread", "user")
-
-        assert run.status == "success"
-        schedule.assert_not_called()
-        saver.adelete_thread.assert_awaited_once_with("thread")
-        session.delete.assert_awaited_once_with(session.scalar.return_value)
-        session.commit.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_deletes_thread_when_wait_times_out(self) -> None:
@@ -584,7 +530,10 @@ class TestCleanupAfterBackgroundRun:
                 new_callable=AsyncMock,
                 side_effect=TimeoutError,
             ),
-            patch("aegra_api.services.run_cleanup._try_delete_thread", return_value=None) as mock_delete,
+            patch(
+                "aegra_api.services.run_cleanup.delete_thread_by_id",
+                new_callable=AsyncMock,
+            ) as mock_delete,
         ):
             await _cleanup_after_background_run(run_id, thread_id, user_id)
 
@@ -603,7 +552,10 @@ class TestCleanupAfterBackgroundRun:
                 new_callable=AsyncMock,
                 side_effect=PsycopgError("broker connection lost"),
             ),
-            patch("aegra_api.services.run_cleanup._try_delete_thread", return_value=None) as mock_delete,
+            patch(
+                "aegra_api.services.run_cleanup.delete_thread_by_id",
+                new_callable=AsyncMock,
+            ) as mock_delete,
         ):
             await _cleanup_after_background_run(run_id, thread_id, user_id)
 
