@@ -8,21 +8,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from aegra_api.core.active_runs import executing_runs
+from aegra_api.core.active_runs import RunAttempt, executing_runs
 from aegra_api.models.auth import User
 from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, RunJob
 from aegra_api.models.runs import Durability
 from aegra_api.services import run_executor as run_executor_module
 from aegra_api.services import webhook_delivery
+from aegra_api.services.run_completion import _signal_end_event, _signal_run_done
 from aegra_api.services.run_executor import (
     _GraphResult,
-    _lease_loss_cancellations,
-    _shutdown_cancellations,
-    _signal_end_event,
-    _signal_run_done,
     _stream_legacy,
     _stream_native_v2,
-    _timeout_cancellations,
     execute_run,
 )
 from aegra_api.services.webhook_delivery import RunOutcome, report_run
@@ -64,10 +60,10 @@ class TestExecuteRunSuccess:
             patch("aegra_api.services.run_executor.get_langgraph_service", return_value=mock_service),
             patch("aegra_api.services.run_executor.start_run", mock_start),
             patch("aegra_api.services.run_executor.finalize_run", mock_finalize),
-            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
             patch("aegra_api.services.run_executor.stream_graph_events", return_value=_empty_async_gen()),
-            patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock) as mock_signal_end,
-            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion._signal_end_event", new_callable=AsyncMock) as mock_signal_end,
+            patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock),
             patch("aegra_api.services.run_executor.with_auth_ctx") as mock_auth,
             patch("aegra_api.services.run_executor.flush_otel_spans"),
         ):
@@ -79,7 +75,7 @@ class TestExecuteRunSuccess:
 
             await execute_run(_make_job())
 
-        mock_start.assert_awaited_once_with("run-1", user_id="user-1")
+        mock_start.assert_awaited_once_with("run-1", user_id="user-1", attempt=None)
 
         # finalize_run called once for success
         mock_finalize.assert_awaited_once()
@@ -97,8 +93,8 @@ class TestExecuteRunCancelledError:
         with (
             patch("aegra_api.services.run_executor.start_run", mock_start),
             patch("aegra_api.services.run_executor.finalize_run", mock_finalize),
-            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock),
             patch(
                 "aegra_api.services.run_executor._stream_graph",
                 new_callable=AsyncMock,
@@ -112,7 +108,7 @@ class TestExecuteRunCancelledError:
             with pytest.raises(asyncio.CancelledError):
                 await execute_run(_make_job())
 
-        mock_start.assert_awaited_once_with("run-1", user_id="user-1")
+        mock_start.assert_awaited_once_with("run-1", user_id="user-1", attempt=None)
         # finalize_run called for "interrupted"
         mock_finalize.assert_awaited_once()
         assert mock_finalize.await_args.kwargs["status"] == "interrupted"
@@ -127,8 +123,8 @@ class TestExecuteRunCancelledError:
         with (
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.finalize_run", mock_finalize),
-            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock),
             patch(
                 "aegra_api.services.run_executor._stream_graph",
                 new_callable=AsyncMock,
@@ -138,12 +134,9 @@ class TestExecuteRunCancelledError:
         ):
             mock_streaming.signal_run_error = AsyncMock()
             mock_streaming.cleanup_run = AsyncMock()
-            _timeout_cancellations.add("run-1")
-            try:
-                with pytest.raises(asyncio.CancelledError):
-                    await execute_run(job)
-            finally:
-                _timeout_cancellations.discard("run-1")
+            attempt = RunAttempt("run-1", "worker", timed_out=True)
+            with pytest.raises(asyncio.CancelledError):
+                await execute_run(job, attempt=attempt)
 
         mock_finalize.assert_awaited_once_with(
             "run-1",
@@ -155,6 +148,7 @@ class TestExecuteRunCancelledError:
             error="Job exceeded maximum execution time",
             error_type="TimeoutError",
             webhook_job=job,
+            attempt=attempt,
         )
         mock_streaming.signal_run_error.assert_awaited_once_with(
             "run-1",
@@ -172,8 +166,8 @@ class TestExecuteRunException:
         with (
             patch("aegra_api.services.run_executor.start_run", mock_start),
             patch("aegra_api.services.run_executor.finalize_run", mock_finalize),
-            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock),
             patch(
                 "aegra_api.services.run_executor._stream_graph",
                 new_callable=AsyncMock,
@@ -186,7 +180,7 @@ class TestExecuteRunException:
 
             await execute_run(_make_job())
 
-        mock_start.assert_awaited_once_with("run-1", user_id="user-1")
+        mock_start.assert_awaited_once_with("run-1", user_id="user-1", attempt=None)
         # finalize_run called for "error"
         mock_finalize.assert_awaited_once()
         assert mock_finalize.await_args.kwargs["status"] == "error"
@@ -325,8 +319,8 @@ class TestSignalEndEvent:
         mock_broker.is_finished.return_value = False
         mock_broker.put = AsyncMock()
 
-        with patch("aegra_api.services.run_executor.broker_manager") as mock_bm:
-            mock_bm.get_broker.return_value = mock_broker
+        with patch("aegra_api.services.run_completion.broker_manager") as mock_bm:
+            mock_bm.get_or_create_broker.return_value = mock_broker
             mock_bm.allocate_event_id = AsyncMock(return_value="run-1_event_5")
 
             await _signal_end_event("run-1", "success")
@@ -334,20 +328,23 @@ class TestSignalEndEvent:
         mock_broker.put.assert_awaited_once_with("run-1_event_5", ("end", {"status": "success"}))
 
     @pytest.mark.asyncio
-    async def test_noop_when_broker_is_none(self) -> None:
-        with patch("aegra_api.services.run_executor.broker_manager") as mock_bm:
-            mock_bm.get_broker.return_value = None
+    async def test_closes_stream_even_without_previous_output(self) -> None:
+        with patch("aegra_api.services.run_completion.broker_manager") as mock_bm:
+            broker = mock_bm.get_or_create_broker.return_value
+            broker.is_finished.return_value = False
+            broker.put = AsyncMock()
+            mock_bm.allocate_event_id = AsyncMock(return_value="run-1_event_1")
 
             await _signal_end_event("run-1", "success")
-            # No error, no put call
+            broker.put.assert_awaited_once_with("run-1_event_1", ("end", {"status": "success"}))
 
     @pytest.mark.asyncio
     async def test_noop_when_broker_is_finished(self) -> None:
         mock_broker = MagicMock()
         mock_broker.is_finished.return_value = True
 
-        with patch("aegra_api.services.run_executor.broker_manager") as mock_bm:
-            mock_bm.get_broker.return_value = mock_broker
+        with patch("aegra_api.services.run_completion.broker_manager") as mock_bm:
+            mock_bm.get_or_create_broker.return_value = mock_broker
 
             await _signal_end_event("run-1", "success")
 
@@ -357,7 +354,7 @@ class TestSignalRunDone:
     async def test_sets_redis_key(self) -> None:
         mock_client = AsyncMock()
 
-        with patch("aegra_api.services.run_executor.redis_manager") as mock_rm:
+        with patch("aegra_api.services.run_completion.redis_manager") as mock_rm:
             mock_rm.get_client.return_value = mock_client
 
             await _signal_run_done("run-1")
@@ -373,8 +370,8 @@ class TestSignalRunDone:
         mock_client = AsyncMock()
 
         with (
-            patch("aegra_api.services.run_executor.redis_manager") as mock_rm,
-            patch("aegra_api.services.run_executor.settings") as mock_settings,
+            patch("aegra_api.services.run_completion.redis_manager") as mock_rm,
+            patch("aegra_api.services.run_completion.settings") as mock_settings,
         ):
             mock_rm.get_client.return_value = mock_client
             mock_settings.redis.REDIS_CHANNEL_PREFIX = "aegra:agent-foo:run:"
@@ -386,7 +383,7 @@ class TestSignalRunDone:
 
     @pytest.mark.asyncio
     async def test_logs_debug_on_redis_failure(self) -> None:
-        with patch("aegra_api.services.run_executor.redis_manager") as mock_rm:
+        with patch("aegra_api.services.run_completion.redis_manager") as mock_rm:
             mock_rm.get_client.side_effect = Exception("connection refused")
 
             # Should not raise
@@ -411,10 +408,10 @@ class TestOtelFlushOnRunCompletion:
             patch("aegra_api.services.run_executor.get_langgraph_service", return_value=mock_service),
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock, return_value=True),
-            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
             patch("aegra_api.services.run_executor.stream_graph_events", return_value=_empty_async_gen()),
-            patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock),
-            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock) as mock_signal_done,
+            patch("aegra_api.services.run_completion._signal_end_event", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock) as mock_signal_done,
             patch("aegra_api.services.run_executor.with_auth_ctx") as mock_auth,
             patch("aegra_api.services.run_executor.flush_otel_spans") as mock_flush,
         ):
@@ -435,8 +432,8 @@ class TestOtelFlushOnRunCompletion:
         with (
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock, return_value=True),
-            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock),
             patch(
                 "aegra_api.services.run_executor._stream_graph",
                 new_callable=AsyncMock,
@@ -456,8 +453,8 @@ class TestOtelFlushOnRunCompletion:
         with (
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock, return_value=True),
-            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock),
             patch(
                 "aegra_api.services.run_executor._stream_graph",
                 new_callable=AsyncMock,
@@ -478,8 +475,8 @@ class TestOtelFlushOnRunCompletion:
         with (
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock, return_value=True),
-            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock),
             patch(
                 "aegra_api.services.run_executor._stream_graph",
                 new_callable=AsyncMock,
@@ -490,12 +487,8 @@ class TestOtelFlushOnRunCompletion:
             mock_streaming.signal_run_cancelled = AsyncMock()
             mock_streaming.cleanup_run = AsyncMock()
 
-            _lease_loss_cancellations.add("run-1")
-            try:
-                with pytest.raises(asyncio.CancelledError):
-                    await execute_run(_make_job())
-            finally:
-                _lease_loss_cancellations.discard("run-1")
+            with pytest.raises(asyncio.CancelledError):
+                await execute_run(_make_job(), attempt=RunAttempt("run-1", "worker", lost=True))
 
         mock_flush.assert_not_called()
 
@@ -504,8 +497,8 @@ class TestOtelFlushOnRunCompletion:
         with (
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock),
-            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock),
             patch(
                 "aegra_api.services.run_executor._stream_graph",
                 new_callable=AsyncMock,
@@ -516,12 +509,8 @@ class TestOtelFlushOnRunCompletion:
             mock_streaming.signal_run_cancelled = AsyncMock()
             mock_streaming.cleanup_run = AsyncMock()
 
-            _shutdown_cancellations.add("run-1")
-            try:
-                with pytest.raises(asyncio.CancelledError):
-                    await execute_run(_make_job())
-            finally:
-                _shutdown_cancellations.discard("run-1")
+            with pytest.raises(asyncio.CancelledError):
+                await execute_run(_make_job(), attempt=RunAttempt("run-1", "worker", draining=True))
 
         mock_flush.assert_not_called()
 
@@ -530,9 +519,9 @@ class TestOtelFlushOnRunCompletion:
         with (
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock, return_value=True),
-            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock),
-            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock) as mock_signal_done,
+            patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion._signal_end_event", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock) as mock_signal_done,
             patch(
                 "aegra_api.services.run_executor._stream_graph",
                 new_callable=AsyncMock,
@@ -553,9 +542,9 @@ class TestOtelFlushOnRunCompletion:
         with (
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock, return_value=True),
-            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock),
-            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock) as mock_signal_done,
+            patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion._signal_end_event", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock) as mock_signal_done,
             patch(
                 "aegra_api.services.run_executor._stream_graph",
                 new_callable=AsyncMock,
@@ -587,10 +576,10 @@ class TestOtelFlushOnRunCompletion:
             patch("aegra_api.services.run_executor.get_langgraph_service", return_value=mock_service),
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock, return_value=True),
-            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
             patch("aegra_api.services.run_executor.stream_graph_events", return_value=_empty_async_gen()),
-            patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock),
-            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion._signal_end_event", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock),
             patch("aegra_api.services.run_executor.with_auth_ctx") as mock_auth,
             patch("aegra_api.services.run_executor.flush_otel_spans", return_value=False),
             patch("aegra_api.services.run_executor.logger") as mock_logger,
@@ -621,8 +610,8 @@ class TestLeaseLossCancellation:
         with (
             patch("aegra_api.services.run_executor.start_run", mock_start),
             patch("aegra_api.services.run_executor.finalize_run", mock_finalize),
-            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor._signal_run_done", mock_signal_done),
+            patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion._signal_run_done", mock_signal_done),
             patch(
                 "aegra_api.services.run_executor._stream_graph",
                 new_callable=AsyncMock,
@@ -634,12 +623,8 @@ class TestLeaseLossCancellation:
             mock_streaming.cleanup_run = AsyncMock()
 
             # Simulate heartbeat marking this as a lease-loss cancel
-            _lease_loss_cancellations.add("run-1")
-            try:
-                with pytest.raises(asyncio.CancelledError):
-                    await execute_run(_make_job())
-            finally:
-                _lease_loss_cancellations.discard("run-1")
+            with pytest.raises(asyncio.CancelledError):
+                await execute_run(_make_job(), attempt=RunAttempt("run-1", "worker", lost=True))
 
         # finalize_run must NOT be called — the new worker owns this run
         mock_finalize.assert_not_awaited()
@@ -660,8 +645,8 @@ class TestLeaseLossCancellation:
         with (
             patch("aegra_api.services.run_executor.start_run", mock_start),
             patch("aegra_api.services.run_executor.finalize_run", mock_finalize),
-            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor._signal_run_done", mock_signal_done),
+            patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion._signal_run_done", mock_signal_done),
             patch(
                 "aegra_api.services.run_executor._stream_graph",
                 new_callable=AsyncMock,
@@ -696,8 +681,8 @@ class TestShutdownDrainCancellation:
         with (
             patch("aegra_api.services.run_executor.start_run", mock_start),
             patch("aegra_api.services.run_executor.finalize_run", mock_finalize),
-            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor._signal_run_done", mock_signal_done),
+            patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion._signal_run_done", mock_signal_done),
             patch(
                 "aegra_api.services.run_executor._stream_graph",
                 new_callable=AsyncMock,
@@ -708,12 +693,8 @@ class TestShutdownDrainCancellation:
             mock_streaming.signal_run_cancelled = AsyncMock()
             mock_streaming.cleanup_run = AsyncMock()
 
-            _shutdown_cancellations.add("run-1")
-            try:
-                with pytest.raises(asyncio.CancelledError):
-                    await execute_run(_make_job())
-            finally:
-                _shutdown_cancellations.discard("run-1")
+            with pytest.raises(asyncio.CancelledError):
+                await execute_run(_make_job(), attempt=RunAttempt("run-1", "worker", draining=True))
 
         # finalize_run must NOT be called — the run is requeued for another instance
         mock_finalize.assert_not_awaited()
@@ -730,8 +711,8 @@ class TestShutdownDrainCancellation:
         with (
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock),
-            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock),
             patch(
                 "aegra_api.services.run_executor._stream_graph",
                 new_callable=AsyncMock,
@@ -742,11 +723,10 @@ class TestShutdownDrainCancellation:
             mock_streaming.signal_run_cancelled = AsyncMock()
             mock_streaming.cleanup_run = AsyncMock()
 
-            _shutdown_cancellations.add("run-1")
             with pytest.raises(asyncio.CancelledError):
-                await execute_run(_make_job())
+                await execute_run(_make_job(), attempt=RunAttempt("run-1", "worker", draining=True))
 
-        assert "run-1" not in _shutdown_cancellations
+        assert not RunAttempt("run-1", "worker").draining
 
 
 class TestTerminalStateRaces:
@@ -756,8 +736,8 @@ class TestTerminalStateRaces:
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=False),
             patch("aegra_api.services.run_executor._stream_graph", new_callable=AsyncMock) as mock_stream,
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock) as mock_finalize,
-            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock),
             patch("aegra_api.services.run_executor.flush_otel_spans"),
         ):
             mock_streaming.cleanup_run = AsyncMock()
@@ -774,9 +754,9 @@ class TestTerminalStateRaces:
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor._stream_graph", new_callable=AsyncMock, return_value=graph_result),
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock, return_value=False),
-            patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock) as mock_signal_end,
-            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion._signal_end_event", new_callable=AsyncMock) as mock_signal_end,
+            patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock) as mock_done,
             patch("aegra_api.services.run_executor.flush_otel_spans"),
         ):
             mock_streaming.cleanup_run = AsyncMock()
@@ -784,6 +764,8 @@ class TestTerminalStateRaces:
             await execute_run(_make_job())
 
         mock_signal_end.assert_not_awaited()
+        mock_done.assert_not_awaited()
+        mock_streaming.cleanup_run.assert_not_awaited()
 
 
 def _stream_filling(
@@ -791,7 +773,7 @@ def _stream_filling(
 ) -> Callable[[RunJob, _GraphResult], Awaitable[_GraphResult]]:
     """A ``_stream_graph`` stand-in that streams *data* into the caller's result, then optionally fails."""
 
-    async def _fake(_job: RunJob, result: _GraphResult) -> _GraphResult:
+    async def _fake(_job: RunJob, result: _GraphResult, *, attempt: RunAttempt | None = None) -> _GraphResult:
         result.data = data
         result.state = data
         result.has_interrupt = interrupt
@@ -806,14 +788,14 @@ async def _finalize_that_wins(
     run_id: str, _thread_id: str, *, status: str, webhook_job: RunJob, **_kwargs: Any
 ) -> bool:
     """A finalize whose update wins: like finalize_run, it reports the run."""
-    report_run(webhook_job, RunOutcome(status=status), run_id=run_id)
+    report_run(webhook_job, RunOutcome(status=status), run_id=run_id, attempt=_kwargs.get("attempt"))
     return True
 
 
 def _cancel_committed_elsewhere(data: dict[str, Any]) -> Callable[[RunJob, _GraphResult], Awaitable[_GraphResult]]:
     """A ``_stream_graph`` stand-in during which another actor commits the run's cancel and reports it."""
 
-    async def _fake(job: RunJob, result: _GraphResult) -> _GraphResult:
+    async def _fake(job: RunJob, result: _GraphResult, *, attempt: RunAttempt | None = None) -> _GraphResult:
         result.data = data
         result.state = data
         report_run(None, RunOutcome(status="interrupted"), run_id=job.identity.run_id)
@@ -831,6 +813,7 @@ class TestExecuteRunWebhook:
         *,
         finalize: AsyncMock | None = None,
         start: AsyncMock | None = None,
+        attempt: RunAttempt | None = None,
     ) -> tuple[MagicMock, AsyncMock, RunJob]:
         job = _make_job()
         finalize = finalize or AsyncMock(side_effect=_finalize_that_wins)
@@ -838,16 +821,16 @@ class TestExecuteRunWebhook:
             patch("aegra_api.services.run_executor.start_run", start or AsyncMock(return_value=True)),
             patch("aegra_api.services.run_executor._stream_graph", stream),
             patch("aegra_api.services.run_executor.finalize_run", finalize),
-            patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock),
-            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion._signal_end_event", new_callable=AsyncMock),
+            patch("aegra_api.services.run_completion.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion._signal_run_done", new_callable=AsyncMock),
             patch.object(webhook_delivery, "notify_run_finished") as mock_notify,
         ):
             mock_streaming.cleanup_run = AsyncMock()
             mock_streaming.signal_run_error = AsyncMock()
             mock_streaming.signal_run_cancelled = AsyncMock()
             with contextlib.suppress(asyncio.CancelledError):
-                await execute_run(job)
+                await execute_run(job, attempt=attempt)
         return mock_notify, finalize, job
 
     @staticmethod
@@ -886,11 +869,9 @@ class TestExecuteRunWebhook:
         assert self._outcome(mock_notify, job).values == {"count": 1}
 
     async def test_timeout_is_finalized_as_a_timeout_error(self) -> None:
-        _timeout_cancellations.add("run-1")
-        try:
-            mock_notify, finalize, job = await self._execute(_stream_filling({}, error=asyncio.CancelledError()))
-        finally:
-            _timeout_cancellations.discard("run-1")
+        mock_notify, finalize, job = await self._execute(
+            _stream_filling({}, error=asyncio.CancelledError()), attempt=RunAttempt("run-1", "worker", timed_out=True)
+        )
 
         kwargs = finalize.await_args.kwargs
         assert (kwargs["status"], kwargs["error"], kwargs["error_type"]) == (
@@ -909,13 +890,12 @@ class TestExecuteRunWebhook:
         assert finalize.await_args.kwargs["webhook_job"] is job
         assert self._outcome(mock_notify, job).status == "interrupted"
 
-    @pytest.mark.parametrize("cancellations", [_lease_loss_cancellations, _shutdown_cancellations])
-    async def test_run_that_resumes_elsewhere_is_neither_finalized_nor_reported(self, cancellations: set[str]) -> None:
-        cancellations.add("run-1")
-        try:
-            mock_notify, finalize, _job = await self._execute(_stream_filling({}, error=asyncio.CancelledError()))
-        finally:
-            cancellations.discard("run-1")
+    @pytest.mark.parametrize("lost", [True, False])
+    async def test_run_that_resumes_elsewhere_is_neither_finalized_nor_reported(self, lost: bool) -> None:
+        mock_notify, finalize, _job = await self._execute(
+            _stream_filling({}, error=asyncio.CancelledError()),
+            attempt=RunAttempt("run-1", "worker", lost=lost, draining=not lost),
+        )
 
         finalize.assert_not_awaited()
         mock_notify.assert_not_called()
@@ -979,7 +959,7 @@ class TestExecuteRunWebhook:
     async def test_run_is_listed_as_executing_only_while_execute_run_runs(self) -> None:
         seen_while_streaming: list[bool] = []
 
-        async def _stream(job: RunJob, result: _GraphResult) -> _GraphResult:
+        async def _stream(job: RunJob, result: _GraphResult, *, attempt: RunAttempt | None = None) -> _GraphResult:
             seen_while_streaming.append(job.identity.run_id in executing_runs)
             return result
 

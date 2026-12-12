@@ -20,6 +20,7 @@ from aegra_api.core.orm import _get_session_maker
 from aegra_api.services.executor import executor
 from aegra_api.services.run_status import interrupt_run_before_delete
 from aegra_api.services.streaming_service import streaming_service
+from aegra_api.settings import settings
 
 logger = structlog.getLogger(__name__)
 
@@ -45,6 +46,10 @@ async def delete_thread_by_id(thread_id: str, user_id: str) -> None:
             RunORM.status.in_(["pending", "running"]),
         )
         active_runs_list = (await session.scalars(active_runs_stmt)).all()
+        # A waiter can stop on timeout or shutdown while a worker is taking over.
+        if active_runs_list and settings.redis.REDIS_BROKER_ENABLED:
+            logger.info("Keeping ephemeral thread with an active run", thread_id=thread_id)
+            return
 
         for run in active_runs_list:
             run_id = run.run_id

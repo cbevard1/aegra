@@ -442,6 +442,28 @@ class TestDeleteThreadById:
                 await _delete_thread_by_id(thread_id, user_id)
 
 
+@pytest.mark.parametrize("status", ["running", "pending"])
+async def test_ephemeral_cleanup_preserves_active_worker_during_recovery(status: str) -> None:
+    session = AsyncMock()
+    run = RunORM(run_id="run", thread_id="thread", user_id="user", status=status)
+    session.scalars.return_value = MagicMock()
+    session.scalars.return_value.all.return_value = [run]
+    maker = MagicMock()
+    maker.return_value.__aenter__.return_value = session
+    with (
+        patch("aegra_api.services.run_cleanup._get_session_maker", return_value=maker),
+        patch("aegra_api.services.run_cleanup.interrupt_run_before_delete") as stop,
+        patch("aegra_api.services.run_cleanup.db_manager") as database,
+        patch("aegra_api.services.run_cleanup.streaming_service.cancel_run"),
+        patch("aegra_api.settings.settings.redis.REDIS_BROKER_ENABLED", True),
+    ):
+        database.get_checkpointer.return_value.adelete_thread = AsyncMock()
+        await _delete_thread_by_id("thread", "user")
+        stop.assert_not_awaited()
+        database.get_checkpointer.return_value.adelete_thread.assert_not_awaited()
+        session.delete.assert_not_awaited()
+
+
 class TestCleanupAfterBackgroundRun:
     """Tests for the _cleanup_after_background_run helper."""
 

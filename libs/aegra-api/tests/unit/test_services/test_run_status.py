@@ -1,11 +1,13 @@
 """Unit tests for run_status service."""
 
+import asyncio
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from aegra_api.core.active_runs import RunAttempt
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.models.auth import User
 from aegra_api.models.run_job import RunBehavior, RunIdentity, RunJob
@@ -72,6 +74,42 @@ class TestStartRun:
 
 
 class TestFinalizeRun:
+    async def test_heartbeat_observing_own_terminal_commit_does_not_suppress_report(self) -> None:
+        session = _session_whose_update(wins=True, events=[])
+        attempt = RunAttempt("run-1", "worker")
+        committing = asyncio.Event()
+        acknowledged = asyncio.Event()
+
+        async def commit() -> None:
+            committing.set()
+            await acknowledged.wait()
+
+        async def finish() -> None:
+            assert await finalize_run(
+                "run-1",
+                "thread-1",
+                user_id="user-1",
+                status="success",
+                thread_status="idle",
+                webhook_job=None,
+                attempt=attempt,
+            )
+
+        session.commit.side_effect = commit
+        with (
+            patch("aegra_api.services.run_status._get_session_maker", return_value=_make_mock_session_maker(session)),
+            patch("aegra_api.services.run_status.report_run") as report,
+        ):
+            attempt.job_task = asyncio.create_task(finish())
+            await asyncio.wait_for(committing.wait(), timeout=1)
+            # PostgreSQL has released the row lock, but the commit reply is still in flight.
+            attempt.lose_claim()
+            acknowledged.set()
+            await attempt.job_task
+
+        report.assert_called_once()
+        assert report.call_args.args[1].status == "success"
+
     @pytest.mark.asyncio
     async def test_finalizes_only_an_active_run(self) -> None:
         session = _make_mock_session()
@@ -240,7 +278,7 @@ class TestFinalizeRunReport:
         assert events == ["commit", "report"]
         reported_job, outcome = mock_report.call_args.args
         assert reported_job is job
-        assert mock_report.call_args.kwargs == {"run_id": "run-1"}
+        assert mock_report.call_args.kwargs == {"run_id": "run-1", "attempt": None}
         assert outcome.status == kwargs["status"]
         assert outcome.error == expected_error
         assert outcome.values is None
