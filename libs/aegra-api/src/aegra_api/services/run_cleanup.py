@@ -32,8 +32,15 @@ _background_cleanup_tasks: set[asyncio.Task[None]] = set()
 _CLEANUP_ERRORS: tuple[type[BaseException], ...] = (RedisError, SQLAlchemyError, OSError, PsycopgError)
 
 
-async def delete_thread_by_id(thread_id: str, user_id: str) -> bool:
-    """Delete an ephemeral thread and its runs. Return False if a worker still needs it.
+async def delete_thread_by_id(thread_id: str, user_id: str) -> None:
+    """Delete an ephemeral thread now or defer cleanup until its worker finishes."""
+    active_run_id = await _try_delete_thread(thread_id, user_id)
+    if active_run_id is not None:
+        schedule_background_cleanup(active_run_id, thread_id, user_id)
+
+
+async def _try_delete_thread(thread_id: str, user_id: str) -> str | None:
+    """Delete an ephemeral thread and its runs, or return the run ID still using it.
 
     Opens its own DB session so it can be called after the request session has
     been closed (e.g. in a finally block or background task).
@@ -49,7 +56,7 @@ async def delete_thread_by_id(thread_id: str, user_id: str) -> bool:
         # A waiter can stop on timeout or shutdown while a worker is taking over.
         if active_runs_list and settings.redis.REDIS_BROKER_ENABLED:
             logger.info("Keeping ephemeral thread with an active run", thread_id=thread_id)
-            return False
+            return active_runs_list[0].run_id
 
         for run in active_runs_list:
             run_id = run.run_id
@@ -77,7 +84,7 @@ async def delete_thread_by_id(thread_id: str, user_id: str) -> bool:
             await db_manager.get_checkpointer().adelete_thread(thread_id)
             await session.delete(thread)
             await session.commit()
-        return True
+        return None
 
 
 async def cleanup_after_background_run(run_id: str, thread_id: str, user_id: str) -> None:
@@ -98,13 +105,16 @@ async def cleanup_after_background_run(run_id: str, thread_id: str, user_id: str
             logger.exception("Error waiting for background run", run_id=run_id)
 
         try:
-            if await delete_thread_by_id(thread_id, user_id):
-                return
+            active_run_id = await _try_delete_thread(thread_id, user_id)
         except _CLEANUP_ERRORS:
             logger.exception("Failed to delete ephemeral thread", thread_id=thread_id, run_id=run_id)
             return
 
+        if active_run_id is None:
+            return
+
         # Keep this waiter through a handoff. Avoid spinning on a stale done key.
+        run_id = active_run_id
         await asyncio.sleep(1.0)
 
 

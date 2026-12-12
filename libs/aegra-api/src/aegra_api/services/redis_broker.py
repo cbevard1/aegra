@@ -161,14 +161,17 @@ class RedisRunBroker(BaseRunBroker):
         script = redis_manager.get_client().register_script(_APPEND)
         keys = [self._revision_key, self._cache_key, self._counter_key]
         messages = [_serialize_payload(payload) for payload in payloads]
+        stage = "redis"
         try:
             async with asyncio.timeout(redis_manager.operation_timeout_seconds):
                 for _ in range(_PUT_MAX_ATTEMPTS):
                     current = ""
                     if authorize is not None:
                         current = await script(keys=keys, args=[_REPLAY_TTL_SECONDS, uuid4().hex])
+                        stage = "claim_check"
                         if current.startswith("!") or not await authorize():
                             return
+                        stage = "redis"
                     args: list[str | int] = [
                         _REPLAY_TTL_SECONDS,
                         ("!" if terminal else "") + uuid4().hex,
@@ -182,7 +185,9 @@ class RedisRunBroker(BaseRunBroker):
                     # checking the claim again. All other outcomes are final.
                     if await _commit_events(script, keys, args) != 0:
                         return
-        except (RedisError, TimeoutError):
+        except TimeoutError:
+            logger.warning("Stream publication timed out", run_id=self.run_id, stage=stage)
+        except RedisError:
             logger.warning("Stream write failed", run_id=self.run_id, exc_info=True)
 
     async def aiter(self) -> AsyncIterator[tuple[str, Any]]:

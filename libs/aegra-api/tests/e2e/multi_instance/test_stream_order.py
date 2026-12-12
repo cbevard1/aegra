@@ -4,7 +4,7 @@ import asyncio
 import json
 import os
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
@@ -13,6 +13,7 @@ import psycopg
 import pytest
 from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
+from structlog.testing import capture_logs
 
 from aegra_api.core import orm
 from aegra_api.core.active_runs import RunAttempt
@@ -109,6 +110,25 @@ async def test_each_token_needs_a_current_claim_even_before_replacement(stream: 
     assert not broker.is_finished()
 
 
+async def test_pool_exhaustion_skips_only_the_unverified_token(stream: Stream, monkeypatch: pytest.MonkeyPatch) -> None:
+    pool = db_manager.lg_pool
+    assert pool is not None
+    async with stream.observe() as events:
+        await stream.token(stream.attempt, "before")
+        async with AsyncExitStack() as connections:
+            for _ in range(pool.max_size):
+                await connections.enter_async_context(pool.connection())
+            with monkeypatch.context() as patch, capture_logs() as logs:
+                patch.setattr(type(redis_manager), "operation_timeout_seconds", 0.1)
+                async with asyncio.timeout(2):
+                    await stream.token(stream.attempt, "unverified")
+            assert any(log.get("stage") == "claim_check" and log["log_level"] == "warning" for log in logs)
+        assert not stream.attempt.lost
+        await stream.token(stream.attempt, "after")
+
+    assert events == [["messages", "before"], ["messages", "after"]]
+
+
 @pytest.mark.parametrize("first", ["original", "replacement", "terminal", "expired", "recreated"])
 async def test_authorized_token_cannot_follow_replacement(
     stream: Stream, monkeypatch: pytest.MonkeyPatch, first: str
@@ -166,6 +186,17 @@ async def test_authorized_token_cannot_follow_replacement(
     else:
         expected = ["old", "new"] if first == "original" else ["new"]
         assert events == [["messages", payload] for payload in expected]
+
+
+async def test_graph_cannot_publish_terminal_events_while_run_is_active(stream: Stream) -> None:
+    attempt = stream.attempt
+    async with stream.observe() as events:
+        for name in ("error", "end"):
+            await stream.broker.publish(
+                attempt.run_id, (name, {}), attempt=attempt, thread_id=stream.thread_id, user_id="owner"
+            )
+        await stream.token(attempt, "still running")
+    assert events == [["messages", "still running"]]
 
 
 @pytest.mark.parametrize(

@@ -251,6 +251,10 @@ The actor that commits the final state also reports the outcome, closes the stre
 A handoff leaves the stream open.
 The final transaction updates the thread only if no other run is active.
 
+For stateless runs with automatic cleanup, a wait timeout or stream error can end the response while the run is still pending or running.
+Aegra keeps the temporary thread and retries deletion in the background after the run finishes.
+This cleanup task runs in the API process and cannot survive its termination.
+
 **Rolling upgrades** use the existing schema and deployment settings.
 Older workers can still write without checking the unique claim.
 Full protection starts after all old workers have drained or stopped.
@@ -268,6 +272,7 @@ The setting leaves later pool users unaffected.
 
 Static graphs and factories must return a graph that supports LangGraph's `copy(update=...)` and uses the checkpointer Aegra installs on the copy.
 A worker fails the run before the first node if the copy fails, ignores the saver, sets `__pregel_checkpointer` or customizes how LangGraph selects the saver.
+If the installed LangGraph version lacks a required checkpointer hook, the worker reports the missing hook before execution.
 Local execution and API state edits still use the ordinary LangGraph saver.
 
 Recovery may repeat a step whose result never reached a checkpoint.
@@ -278,20 +283,24 @@ Use an idempotency key or a conditional write when repeating an effect could cau
 
 Both streaming protocols keep the run's earlier events within the [replay limits](/guides/streaming#sse-reconnection).
 For each event, including each token, the worker reads the open Redis revision and then checks its claim in PostgreSQL.
+Each check borrows a connection from the same LangGraph pool used for checkpoints and Store operations.
 A Lua script accepts the event only at that revision, assigns its public ID, updates replay, publishes it and advances the revision atomically.
 
-The Redis revision read, PostgreSQL ownership check, script execution and all retries share one publication deadline.
+The Redis revision read, PostgreSQL pool wait and ownership check, script execution and all retries share one publication deadline.
+Fast failures leave time to retry, but a single stalled call can consume the entire deadline.
 By default, the deadline follows `socket_timeout` in `REDIS_URL`.
 Set [`REDIS_SOCKET_TIMEOUT_SECONDS`](/reference/environment-variables#redis) to override both the shared pool's socket timeout and the deadline.
 Without a positive, finite timeout, the deadline alone defaults to 5 seconds.
 
 An event authorized before revocation can still arrive before the replacement's first event.
 Once the replacement publishes or the stream closes, delayed sends from the old attempt are rejected.
-The actor that commits the terminal state closes the stream, including when there was no prior output.
+Only the actor that commits the terminal state can publish `error` or `end` and close the worker stream, even if the graph produced no output.
 An error and its end event share one operation.
 
 Stream delivery is best effort.
-Aegra skips unsafe sends if it cannot verify ownership or run the script.
+If the pool stays busy past the deadline or the PostgreSQL query fails, Aegra logs a warning and skips that event.
+When the publication deadline expires, the warning identifies the stage as `claim_check` or `redis`.
+The run can continue, but the skipped event has no ID and cannot be recovered by replay.
 A Redis outage can interrupt delivery even as PostgreSQL recovers or completes the run.
 Reconnect or query the persisted run status if the final event is missing.
 

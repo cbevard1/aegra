@@ -22,6 +22,11 @@ from aegra_api.services.graph_factory import classify_factory, clear_factory_reg
 from aegra_api.services.langgraph_service import LangGraphService
 
 
+@dataclass
+class State:
+    value: str
+
+
 @pytest.fixture(params=["static", "factory"])
 def service(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[LangGraphService]:
     instance = LangGraphService()
@@ -42,6 +47,21 @@ def service(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> 
         clear_factory_registry("test")
 
 
+@pytest.mark.parametrize("hook", ["_defaults", "_resolve_checkpointer", "_apply_checkpointer_allowlist"])
+async def test_worker_rejects_unsupported_langgraph_when_checkpointer_hook_is_missing(
+    service: LangGraphService, monkeypatch: pytest.MonkeyPatch, hook: str
+) -> None:
+    builder = StateGraph(State)
+    builder.add_node("noop", lambda state: state)
+    builder.add_edge(START, "noop")
+    service._base_graph_cache["test"] = builder.compile()
+    monkeypatch.delattr(Pregel, hook)
+
+    with pytest.raises(RuntimeError, match=rf"Unsupported LangGraph version.*Pregel\.{hook}"):
+        async with service.get_graph("test", user=User(identity="owner"), attempt=RunAttempt("run", "worker")):
+            pytest.fail("Worker received a graph without a verified checkpointer")
+
+
 @pytest.mark.parametrize(
     "problem",
     ["copy_failure", "ignored_update", "bound_saver", "root_override", "custom_resolver", "instance_resolver"],
@@ -49,10 +69,6 @@ def service(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> 
 async def test_unsafe_worker_graph_never_runs_a_node(
     service: LangGraphService, problem: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    @dataclass
-    class State:
-        value: str
-
     calls: list[State] = []
 
     def node(state: State) -> State:

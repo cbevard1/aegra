@@ -136,9 +136,12 @@ def _bind_persistence(
             raise RuntimeError(f"Graph '{graph_id}' did not retain the worker checkpointer on a fresh copy")
         # A custom resolver can ignore the injected saver or change it between a
         # preflight check and invocation. Require LangGraph's own selection path.
-        hooks = ("_defaults", "_resolve_checkpointer", "_apply_checkpointer_allowlist")
-        if any(inspect.getattr_static(bound, hook) is not getattr(Pregel, hook) for hook in hooks):
-            raise RuntimeError(f"Graph '{graph_id}' overrides worker checkpointer selection")
+        for hook in ("_defaults", "_resolve_checkpointer", "_apply_checkpointer_allowlist"):
+            expected = getattr(Pregel, hook, None)
+            if not callable(expected):
+                raise RuntimeError(f"Unsupported LangGraph version: worker checkpointer requires Pregel.{hook}")
+            if inspect.getattr_static(bound, hook, None) is not expected:
+                raise RuntimeError(f"Graph '{graph_id}' overrides worker checkpointer selection")
         # LangGraph gives a parent graph's configurable override precedence over
         # graph.checkpointer. Root shorthand is also folded into configurable.
         for source in (bound.config, config):

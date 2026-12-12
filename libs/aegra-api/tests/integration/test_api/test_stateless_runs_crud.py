@@ -6,8 +6,10 @@ verifying HTTP status codes, request validation, and delegation behaviour.
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from tests.fixtures.clients import create_test_app, make_client
-from tests.fixtures.database import DummySessionBase
+from tests.fixtures.database import DummyScalarResult, DummySessionBase
 from tests.fixtures.session_fixtures import BasicSession, override_session_dependency
 from tests.fixtures.test_helpers import DummyRun, make_assistant
 
@@ -77,6 +79,40 @@ def _make_session_maker(session_instance: DummySessionBase) -> MagicMock:
     ctx.__aenter__ = AsyncMock(return_value=session_instance)
     ctx.__aexit__ = AsyncMock(return_value=False)
     return MagicMock(return_value=ctx)
+
+
+@pytest.mark.parametrize(
+    ("path", "status", "error"),
+    [("/runs/wait", "pending", "TimeoutError"), ("/runs/stream", "running", "OSError")],
+)
+def test_finished_response_defers_cleanup_while_worker_still_needs_thread(path: str, status: str, error: str) -> None:
+    app = create_test_app(include_runs=True, include_threads=False)
+    run = _run_row(status=status)
+
+    class Session(DummySessionBase):
+        async def scalar(self, _stmt: object) -> object:
+            return run if "from run" in str(_stmt).lower() else None
+
+        async def scalars(self, stmt: object = None) -> DummyScalarResult:
+            return DummyScalarResult([run])
+
+    maker = _make_session_maker(Session())
+    with (
+        patch("aegra_api.api.stateless_runs.uuid4", return_value=run.thread_id),
+        patch("aegra_api.api.runs._get_session_maker", return_value=maker),
+        patch("aegra_api.api.runs._prepare_run", return_value=(run.run_id, run, None)),
+        patch("aegra_api.services.run_waiters._get_session_maker", return_value=maker),
+        patch("aegra_api.services.run_waiters.executor.wait_for_completion", side_effect=TimeoutError),
+        patch("aegra_api.services.streaming_service.broker_manager.get_or_create_broker", side_effect=OSError),
+        patch("aegra_api.services.run_cleanup.settings.redis.REDIS_BROKER_ENABLED", True),
+        patch("aegra_api.services.run_cleanup._get_session_maker", return_value=maker),
+        patch("aegra_api.services.run_cleanup.schedule_background_cleanup") as schedule,
+    ):
+        response = make_client(app).post(path, json={"assistant_id": run.assistant_id, "input": {"msg": "hi"}})
+
+    assert response.status_code == 200
+    assert error in response.text
+    schedule.assert_called_once_with(run.run_id, run.thread_id, run.user_id)
 
 
 # ---------------------------------------------------------------------------

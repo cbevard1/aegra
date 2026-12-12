@@ -41,7 +41,10 @@ uv run --package aegra-api pytest libs/aegra-api/tests/e2e/multi_instance/test_t
 For the focused publication races, enable the Redis broker in pytest itself.
 These cases also start a lease reaper against the disposable PostgreSQL database.
 They exercise lost replies, script cache misses, missing or recreated revisions,
-and a terminal event arriving between replay and subscription.
+and a terminal event arriving between replay and subscription. The pool
+exhaustion test temporarily holds every connection in the test process's
+LangGraph pool and checks that only the unverified token is missing from
+both live delivery and replay.
 
 ```sh
 REDIS_BROKER_ENABLED=true uv run --package aegra-api pytest libs/aegra-api/tests/e2e/multi_instance/test_stream_order.py -v
