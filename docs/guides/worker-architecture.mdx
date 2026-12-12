@@ -231,43 +231,79 @@ sequenceDiagram
 
 ### Ownership during recovery
 
-The run keeps its public ID across retries. Each worker acquisition stores a new **claim ID** in the existing `claimed_by` column. The ID combines the worker name and a fresh UUID, so two attempts by the same worker have different claims. A claim stays private to the server.
+The run keeps its public ID across retries.
+Each worker acquisition stores a new **claim ID** in the existing `claimed_by` column.
+The ID combines the worker name and a fresh UUID, so two attempts by the same worker have different claims.
+A claim stays private to the server.
 
-**Lease expiry** makes the run eligible for recovery. A delayed worker can still renew the lease or finish the run if its update wins the database race. The reaper locks the row and rechecks eligibility before resetting it. Once PostgreSQL commits a change that clears or replaces the claim or ends the run, the old attempt can no longer update the run or its thread. This applies even while the run is pending between attempts.
+**Lease expiry** makes the run eligible for recovery.
+A delayed worker can still renew the lease or finish the run if its update wins the database race.
+The reaper locks the row and rechecks eligibility before resetting it.
+Once PostgreSQL commits a change that clears or replaces the claim or ends the run, the old attempt can no longer update the run or its thread.
+This applies even while the run is pending between attempts.
 
-A worker stops the affected attempt as soon as it confirms a mismatch. It retries transient renewal errors within the last confirmed lease window. A blocked renewal also has a deadline. If the worker still cannot confirm ownership, it stops locally and leaves the lease in place for recovery.
+A worker stops the affected attempt as soon as it confirms a mismatch.
+It retries transient renewal errors within the last confirmed lease window.
+A blocked renewal also has a deadline.
+If the worker still cannot confirm ownership, it stops locally and leaves the lease in place for recovery.
 
-The actor that commits the final state also reports the outcome, closes the stream and wakes waiters. A handoff leaves the stream open. The final transaction updates the thread only if no other run is active.
+The actor that commits the final state also reports the outcome, closes the stream and wakes waiters.
+A handoff leaves the stream open.
+The final transaction updates the thread only if no other run is active.
 
-**Rolling upgrades** use the existing schema and deployment settings. Older workers can still write without checking the unique claim. Full protection starts after all old workers have drained or stopped.
+**Rolling upgrades** use the existing schema and deployment settings.
+Older workers can still write without checking the unique claim.
+Full protection starts after all old workers have drained or stopped.
 
 ### Checkpoints during takeover
 
-In all [durability modes](/guides/threads-and-state#checkpoint-durability), every checkpoint and pending write checks the running claim under a shared lock on the run row. The LangGraph saver uses the same PostgreSQL connection and transaction for the write. A write that locks first can commit before recovery. Once recovery revokes the claim, a resumed worker cannot add checkpoints or pending writes, even before another worker picks up the run.
+In all [durability modes](/guides/threads-and-state#checkpoint-durability), every checkpoint and pending write checks the running claim under a shared lock on the run row.
+The LangGraph saver uses the same PostgreSQL connection and transaction for the write.
+A write that locks first can commit before recovery.
+Once recovery revokes the claim, a resumed worker cannot add checkpoints or pending writes, even before another worker picks up the run.
 
-Each write sets a transaction-local `idle_in_transaction_session_timeout` of `LEASE_DURATION_SECONDS` or the database's shorter enabled limit. If a worker pauses while holding the lock, PostgreSQL can terminate the idle transaction and the reaper can recover the run. The setting leaves later pool users unaffected.
+Each write sets a transaction-local `idle_in_transaction_session_timeout` of `LEASE_DURATION_SECONDS` or the database's shorter enabled limit.
+If a worker pauses while holding the lock, PostgreSQL can terminate the idle transaction and the reaper can recover the run.
+The setting leaves later pool users unaffected.
 
-Static graphs and factories must return a graph that supports LangGraph's `copy(update=...)` and uses the checkpointer Aegra installs on the copy. A worker fails the run before the first node if the copy fails, ignores the saver, sets `__pregel_checkpointer` or customizes how LangGraph selects the saver. Local execution and API state edits still use the ordinary LangGraph saver.
+Static graphs and factories must return a graph that supports LangGraph's `copy(update=...)` and uses the checkpointer Aegra installs on the copy.
+A worker fails the run before the first node if the copy fails, ignores the saver, sets `__pregel_checkpointer` or customizes how LangGraph selects the saver.
+Local execution and API state edits still use the ordinary LangGraph saver.
 
-Recovery may repeat a step whose result never reached a checkpoint. A tool call, S3 upload or graph-authored Store write can already have succeeded outside that transaction. Use an idempotency key or a conditional write when repeating an effect could cause harm.
+Recovery may repeat a step whose result never reached a checkpoint.
+A tool call, S3 upload or graph-authored Store write can already have succeeded outside that transaction.
+Use an idempotency key or a conditional write when repeating an effect could cause harm.
 
 ### Streams during takeover
 
-Both streaming protocols keep the run's earlier events within the [replay limits](/guides/streaming#sse-reconnection). For each event, including each token, the worker reads the open Redis revision and then checks its claim in PostgreSQL. A Lua script accepts the event only at that revision, assigns its public ID, updates replay, publishes it and advances the revision atomically.
+Both streaming protocols keep the run's earlier events within the [replay limits](/guides/streaming#sse-reconnection).
+For each event, including each token, the worker reads the open Redis revision and then checks its claim in PostgreSQL.
+A Lua script accepts the event only at that revision, assigns its public ID, updates replay, publishes it and advances the revision atomically.
 
-The Redis revision read, PostgreSQL ownership check, script execution and all retries share one publication deadline. Aegra uses [`socket_timeout` in `REDIS_URL`](/reference/environment-variables#redis) or falls back to 5 seconds.
+The Redis revision read, PostgreSQL ownership check, script execution and all retries share one publication deadline.
+Aegra uses [`socket_timeout` in `REDIS_URL`](/reference/environment-variables#redis) or falls back to 5 seconds.
 
-An event authorized before revocation can still arrive before the replacement's first event. Once the replacement publishes or the stream closes, delayed sends from the old attempt are rejected. The actor that commits the terminal state closes the stream, including when there was no prior output. An error and its end event share one operation.
+An event authorized before revocation can still arrive before the replacement's first event.
+Once the replacement publishes or the stream closes, delayed sends from the old attempt are rejected.
+The actor that commits the terminal state closes the stream, including when there was no prior output.
+An error and its end event share one operation.
 
-Stream delivery is best effort. Aegra skips unsafe sends if it cannot verify ownership or run the script. A Redis outage can interrupt delivery even as PostgreSQL recovers or completes the run. Reconnect or query the persisted run status if the final event is missing.
+Stream delivery is best effort.
+Aegra skips unsafe sends if it cannot verify ownership or run the script.
+A Redis outage can interrupt delivery even as PostgreSQL recovers or completes the run.
+Reconnect or query the persisted run status if the final event is missing.
 
-Ordering depends on Redis retaining acknowledged writes. Promoting a lagging replica or restoring an old snapshot can bring back an open revision and break ordering. This cannot restore a revoked PostgreSQL claim. Losing only the script cache is safe because the client reloads the script on demand.
+Ordering depends on Redis retaining acknowledged writes.
+Promoting a lagging replica or restoring an old snapshot can bring back an open revision and break ordering.
+This cannot restore a revoked PostgreSQL claim.
+Losing only the script cache is safe because the client reloads the script on demand.
 
 ## Graceful shutdown
 
 On SIGTERM (rolling deploy, pod reschedule, node drain) the executor waits up to `WORKER_DRAIN_TIMEOUT` (default 30s) for in-flight runs to finish. Runs still executing when the window closes are **handed back to the queue**, not finalized: the run is reset to `pending` with its lease cleared and re-enqueued, so another instance resumes it from the last checkpoint — the same guarantee the crash path provides. Clients streaming the run stay connected and pick up events from the resuming worker.
 
-- The drain hands back only claims the worker still owns and unclaimed work that remains pending. An interruption already committed by a user cancellation stays terminal.
+- The drain hands back only claims the worker still owns and unclaimed work that remains pending.
+  An interruption already committed by a user cancellation stays terminal.
 - If Redis is unreachable during the hand-off, the rows are already `pending` and unclaimed, so a surviving instance's reaper re-enqueues them after `STUCK_PENDING_THRESHOLD_SECONDS`.
 - Drain hand-offs do not consume the crash retry budget (`BG_JOB_MAX_RETRIES`).
 
@@ -279,10 +315,12 @@ Cancel requests can arrive at any instance, but the run may be executing on a di
 The API first tries an ownership-safe database update that succeeds only when the run is active and has no owner or an expired lease.
 That path interrupts the run, clears its lease, and marks the thread idle in one transaction when no other run is active.
 The API still broadcasts a best-effort cancellation after this transaction because an expired worker may be delayed rather than dead.
-It also publishes the terminal stream event. If Redis is unavailable, clients may need to query the persisted run status.
+It also publishes the terminal stream event.
+If Redis is unavailable, clients may need to query the persisted run status.
 When the run has a live owner, the API leaves the database state unchanged and uses Redis pub/sub to ask that worker to cancel its task and finalize the run.
 Requests for runs that are already terminal are no-ops, so a late cancellation cannot overwrite a successful or failed result.
-A stop request alone never announces an interruption. The worker can finalize the run only while it still holds that exact claim.
+A stop request alone never announces an interruption.
+The worker can finalize the run only while it still holds that exact claim.
 The response contains the currently persisted state; set `wait=1` to wait for a live worker to finalize the run before returning.
 
 ```mermaid
@@ -328,7 +366,12 @@ sequenceDiagram
 
 ## Redis data layout
 
-Use a single writable Redis endpoint. The default Compose setup includes everything needed. For restricted accounts, grant `EVALSHA` and `SCRIPT LOAD` in addition to the commands required for the queue, subscribers and completion signals. The embedded script uses `GET`, `SET`, `TIME`, `INCR`, `RPUSH`, `LTRIM`, `EXPIRE` and `PUBLISH`. Allow read and write access to the keys below and publish and subscribe access to the run and cancel channels. Adjust the prefixes for `REDIS_CHANNEL_PREFIX` and `WORKER_QUEUE_KEY`.
+Use a single writable Redis endpoint.
+The default Compose setup includes everything needed.
+For restricted accounts, grant `EVALSHA` and `SCRIPT LOAD` in addition to the commands required for the queue, subscribers and completion signals.
+The embedded script uses `GET`, `SET`, `TIME`, `INCR`, `RPUSH`, `LTRIM`, `EXPIRE` and `PUBLISH`.
+Allow read and write access to the keys below and publish and subscribe access to the run and cancel channels.
+Adjust the prefixes for `REDIS_CHANNEL_PREFIX` and `WORKER_QUEUE_KEY`.
 
 | Key | Purpose | Written by | Read by |
 |:----|:--------|:-----------|:--------|
