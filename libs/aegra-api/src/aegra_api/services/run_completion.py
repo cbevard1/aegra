@@ -5,7 +5,7 @@ import asyncio
 import structlog
 from redis import RedisError
 
-from aegra_api.core.redis_manager import REDIS_OPERATION_TIMEOUT_SECONDS, redis_manager
+from aegra_api.core.redis_manager import redis_manager
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.settings import settings
@@ -51,7 +51,7 @@ async def _signal_run_done(run_id: str) -> None:
         return
     try:
         done_key = f"{settings.redis.REDIS_CHANNEL_PREFIX}done:{run_id}"
-        async with asyncio.timeout(REDIS_OPERATION_TIMEOUT_SECONDS):
+        async with asyncio.timeout(redis_manager.operation_timeout_seconds):
             await client.set(done_key, "1", ex=_DONE_KEY_TTL_SECONDS)
     except (RedisError, OSError) as exc:
         logger.debug("Redis done-key set failed", run_id=run_id, error_type=type(exc).__name__)

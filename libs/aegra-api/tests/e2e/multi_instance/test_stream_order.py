@@ -327,8 +327,8 @@ async def test_unresponsive_redis_allows_postgres_completion_and_join(
 
     monkeypatch.setattr(orm, "async_session_maker", None)
     monkeypatch.setattr(stream.redis, "execute_command", blocked)
-    for module in ("redis_broker", "run_completion", "worker_executor"):
-        monkeypatch.setattr(f"aegra_api.services.{module}.REDIS_OPERATION_TIMEOUT_SECONDS", 0.05)
+    pool = stream.redis.connection_pool
+    monkeypatch.setattr(pool, "connection_kwargs", {**pool.connection_kwargs, "socket_timeout": 0.05})
 
     run_id = stream.attempt.run_id
     async with asyncio.timeout(2):

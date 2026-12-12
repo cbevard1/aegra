@@ -255,6 +255,8 @@ Recovery may repeat a step whose result never reached a checkpoint. A tool call,
 
 Both streaming protocols keep the run's earlier events within the [replay limits](/guides/streaming#sse-reconnection). For each event, including each token, the worker reads the open Redis revision and then checks its claim in PostgreSQL. A Lua script accepts the event only at that revision, assigns its public ID, updates replay, publishes it and advances the revision atomically.
 
+The Redis revision read, PostgreSQL ownership check, script execution and all retries share one publication deadline. Aegra uses [`socket_timeout` in `REDIS_URL`](/reference/environment-variables#redis) or falls back to 5 seconds.
+
 An event authorized before revocation can still arrive before the replacement's first event. Once the replacement publishes or the stream closes, delayed sends from the old attempt are rejected. The actor that commits the terminal state closes the stream, including when there was no prior output. An error and its end event share one operation.
 
 Stream delivery is best effort. Aegra skips unsafe sends if it cannot verify ownership or run the script. A Redis outage can interrupt delivery even as PostgreSQL recovers or completes the run. Reconnect or query the persisted run status if the final event is missing.

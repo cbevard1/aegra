@@ -130,6 +130,10 @@ Aegra uses two connection pools: one for SQLAlchemy (metadata) and one for LangG
 | `REDIS_CHANNEL_PREFIX` | `aegra:run:` | Prefix for Redis pub/sub channels |
 | `REDIS_MAX_CONNECTIONS` | `250` | Maximum Redis connection pool size |
 
+Aegra uses a positive, finite `socket_timeout` in `REDIS_URL` as a per-operation deadline in seconds. For example, `redis://localhost:6379/0?socket_timeout=1.5` allows up to 1.5 seconds each for stream publication, replay reads, subscription acknowledgments, cancellation notifications, completion checks and signals, recovery queue checks and requeue batches.
+
+The fallback of 5 seconds applies only to these operations. It leaves the shared pool's socket defaults unchanged. Dedicated `BLPOP` connections use `BLOCKING_SOCKET_TIMEOUT_SECONDS`.
+
 ## Workers
 
 When `REDIS_BROKER_ENABLED=true`, runs are dispatched via a Redis job queue (BLPOP) and executed by concurrent asyncio worker tasks. Each instance runs multiple worker loops, each with a semaphore limiting concurrent jobs. Workers use lease-based crash recovery with heartbeats and a reaper process. See the [worker architecture guide](/guides/worker-architecture) for the full design.

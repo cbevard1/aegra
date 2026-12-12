@@ -18,7 +18,7 @@ from sqlalchemy import select, update
 
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import _get_session_maker
-from aegra_api.core.redis_manager import REDIS_OPERATION_TIMEOUT_SECONDS, redis_manager
+from aegra_api.core.redis_manager import redis_manager
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.metrics import REAPER_RECOVERED_RUNS
 from aegra_api.services.run_completion import notify_run_completed
@@ -234,7 +234,7 @@ class LeaseReaper:
         """Pending runs gone from the job queue; a queued one is only waiting for a worker (#644)."""
         try:
             client = redis_manager.get_client()
-            async with asyncio.timeout(REDIS_OPERATION_TIMEOUT_SECONDS):
+            async with asyncio.timeout(redis_manager.operation_timeout_seconds):
                 # redis-py shares list command signatures between sync and async clients.
                 response = client.lrange(settings.worker.WORKER_QUEUE_KEY, 0, -1)
                 queued = set(await cast(Awaitable[list[str]], response))
@@ -251,7 +251,7 @@ async def requeue_runs(run_ids: list[str]) -> list[str]:
     pushed: list[str] = []
     try:
         client = redis_manager.get_client()
-        async with asyncio.timeout(REDIS_OPERATION_TIMEOUT_SECONDS):
+        async with asyncio.timeout(redis_manager.operation_timeout_seconds):
             for run_id in run_ids:
                 await cast(Awaitable[int], client.rpush(queue_key, run_id))
                 pushed.append(run_id)

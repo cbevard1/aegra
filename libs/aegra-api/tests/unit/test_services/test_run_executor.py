@@ -352,9 +352,7 @@ class TestSignalRunDone:
     async def test_sets_redis_key(self) -> None:
         mock_client = AsyncMock()
 
-        with patch("aegra_api.services.run_completion.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.run_completion.redis_manager.get_client", return_value=mock_client):
             await _signal_run_done("run-1")
 
         mock_client.set.assert_awaited_once()
@@ -368,10 +366,9 @@ class TestSignalRunDone:
         mock_client = AsyncMock()
 
         with (
-            patch("aegra_api.services.run_completion.redis_manager") as mock_rm,
+            patch("aegra_api.services.run_completion.redis_manager.get_client", return_value=mock_client),
             patch("aegra_api.services.run_completion.settings") as mock_settings,
         ):
-            mock_rm.get_client.return_value = mock_client
             mock_settings.redis.REDIS_CHANNEL_PREFIX = "aegra:agent-foo:run:"
 
             await _signal_run_done("run-1")
@@ -381,8 +378,8 @@ class TestSignalRunDone:
 
     @pytest.mark.asyncio
     async def test_logs_debug_on_redis_failure(self) -> None:
-        with patch("aegra_api.services.run_completion.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value.set = AsyncMock(side_effect=RedisConnectionError("connection refused"))
+        with patch("aegra_api.services.run_completion.redis_manager.get_client") as get_client:
+            get_client.return_value.set = AsyncMock(side_effect=RedisConnectionError("connection refused"))
 
             # Should not raise
             await _signal_run_done("run-1")

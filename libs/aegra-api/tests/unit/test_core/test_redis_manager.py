@@ -17,6 +17,31 @@ class TestRedisManager:
     """Test RedisManager lifecycle"""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("query", "expected"),
+        [
+            ("?socket_timeout=7.25", 7.25),
+            ("?socket_timeout=0.25", 0.25),
+            ("", 5.0),
+            ("?socket_timeout=0", 5.0),
+            ("?socket_timeout=-1", 5.0),
+            ("?socket_timeout=nan", 5.0),
+            ("?socket_timeout=inf", 5.0),
+        ],
+    )
+    async def test_operation_timeout_uses_positive_finite_shared_pool_timeout_or_five_seconds(
+        self, monkeypatch: pytest.MonkeyPatch, query: str, expected: float
+    ) -> None:
+        monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_URL", f"redis://localhost:1/0{query}")
+        manager = RedisManager()
+        monkeypatch.setattr(aioredis.Redis, "ping", AsyncMock())
+        await manager.initialize()
+        try:
+            assert manager.operation_timeout_seconds == expected
+        finally:
+            await manager.close()
+
+    @pytest.mark.asyncio
     async def test_initialize_creates_pool_and_pings(self) -> None:
         """Test that initialize creates connection pool and verifies connectivity"""
         manager = RedisManager()

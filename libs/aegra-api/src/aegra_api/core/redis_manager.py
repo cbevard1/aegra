@@ -1,5 +1,6 @@
 """Redis connection manager for the event broker."""
 
+import math
 from urllib.parse import urlparse
 
 import redis.asyncio as aioredis
@@ -16,7 +17,7 @@ logger = structlog.get_logger(__name__)
 
 # A TCP connection can stay open while Redis is paused. Never let a best-effort
 # notification or queue probe block PostgreSQL recovery indefinitely.
-REDIS_OPERATION_TIMEOUT_SECONDS = 2.0
+_DEFAULT_OPERATION_TIMEOUT_SECONDS = 5.0
 
 
 class RedisManager:
@@ -31,6 +32,13 @@ class RedisManager:
         self._client: aioredis.Redis | None = None
         self._blocking_pool: aioredis.ConnectionPool | None = None
         self._blocking_client: aioredis.Redis | None = None
+
+    @property
+    def operation_timeout_seconds(self) -> float:
+        timeout = self._pool.connection_kwargs.get("socket_timeout") if self._pool is not None else None
+        if isinstance(timeout, int | float) and timeout > 0 and math.isfinite(timeout):
+            return timeout
+        return _DEFAULT_OPERATION_TIMEOUT_SECONDS
 
     async def initialize(self) -> None:
         """Create connection pool and verify connectivity."""

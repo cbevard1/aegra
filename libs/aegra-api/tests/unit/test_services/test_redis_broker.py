@@ -5,10 +5,13 @@ import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import NoPermissionError
 
+from aegra_api.core import redis_manager as redis_manager_module
 from aegra_api.core.active_runs import RunAttempt
+from aegra_api.core.redis_manager import RedisManager
 from aegra_api.services.redis_broker import (
     RedisBrokerManager,
     RedisRunBroker,
@@ -116,9 +119,7 @@ class TestRedisRunBroker:
             json.dumps({"event_id": "evt-3", "payload": ["end", {}]}),
         ]
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             events = await broker.replay(None)
 
         assert [event_id for event_id, _ in events] == ["evt-1", "evt-2", "evt-3"]
@@ -154,9 +155,7 @@ class TestRedisRunBroker:
         mock_client.pubsub.return_value = mock_pubsub
         mock_client.lrange = AsyncMock(return_value=[])
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             events: list[tuple[str, object]] = []
             async for event_id, payload in broker.aiter():
                 events.append((event_id, payload))
@@ -192,9 +191,7 @@ class TestRedisRunBroker:
         mock_client.pubsub.return_value = mock_pubsub
         mock_client.lrange = AsyncMock(return_value=[])
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             events: list[tuple[str, object]] = []
             async for event_id, payload in broker.aiter():
                 events.append((event_id, payload))
@@ -231,9 +228,7 @@ class TestRedisRunBroker:
         mock_client.pubsub.return_value = mock_pubsub
         mock_client.lrange = AsyncMock(return_value=[])
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             events: list[tuple[str, object]] = []
             async for event_id, payload in broker.aiter():
                 events.append((event_id, payload))
@@ -250,9 +245,7 @@ class TestRedisRunBroker:
             json.dumps({"event_id": "evt-2", "payload": ["values", {"a": 2}]}),
         ]
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             events = await broker.replay(None)
 
         assert len(events) == 2
@@ -270,9 +263,7 @@ class TestRedisRunBroker:
             json.dumps({"event_id": "evt-3", "payload": ["end", {}]}),
         ]
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             events = await broker.replay("evt-1")
 
         assert len(events) == 2
@@ -288,9 +279,7 @@ class TestRedisRunBroker:
             json.dumps({"event_id": "evt-1", "payload": ["values", {"a": 1}]}),
         ]
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             events = await broker.replay("evt-999")
 
         assert len(events) == 1
@@ -302,9 +291,7 @@ class TestRedisRunBroker:
         mock_client = AsyncMock()
         mock_client.lrange.return_value = []
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             events = await broker.replay(None)
 
         assert events == []
@@ -315,9 +302,7 @@ class TestRedisRunBroker:
         mock_client = AsyncMock()
         mock_client.lrange.side_effect = RedisConnectionError("Redis down")
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             events = await broker.replay(None)
 
         assert events == []
@@ -342,20 +327,25 @@ class TestRedisRunBroker:
         assert events == [("evt-1", ("values", {"a": 1})), ("evt-end", ("end", {"status": "success"}))]
         assert broker.is_finished()
 
-    async def test_timed_out_redis_does_not_block_completion(self) -> None:
+    async def test_redis_url_socket_timeout_bounds_blocked_completion(self, monkeypatch: pytest.MonkeyPatch) -> None:
         manager = RedisBrokerManager()
-        client = MagicMock()
+        redis = RedisManager()
+        monkeypatch.setattr(
+            redis_manager_module.settings.redis, "REDIS_URL", "redis://localhost:1/0?socket_timeout=0.01"
+        )
+        monkeypatch.setattr(Redis, "ping", AsyncMock())
+        monkeypatch.setattr("aegra_api.services.redis_broker.redis_manager", redis)
+        await redis.initialize()
 
-        async def blocked(**kwargs: object) -> None:
+        async def blocked(*args: object, **kwargs: object) -> None:
             await asyncio.Event().wait()
 
-        client.register_script.return_value = blocked
-        with (
-            patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=client),
-            patch("aegra_api.services.redis_broker.REDIS_OPERATION_TIMEOUT_SECONDS", 0.01),
-        ):
+        monkeypatch.setattr(redis.get_client(), "execute_command", blocked)
+        try:
             async with asyncio.timeout(1):
                 await manager.finish("run", "success")
+        finally:
+            await redis.close()
         assert manager.get_or_create_broker("run").is_finished()
 
     def test_mark_finished(self) -> None:
@@ -486,9 +476,7 @@ class TestRedisBrokerManager:
         mock_client = MagicMock()
         mock_client.publish = AsyncMock()
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             await manager.request_cancel("run-123", "cancel")
 
             mock_client.publish.assert_awaited_once()
@@ -505,11 +493,9 @@ class TestRedisBrokerManager:
         mock_client.publish = AsyncMock(side_effect=RedisConnectionError("Redis down"))
 
         with (
-            patch("aegra_api.services.redis_broker.redis_manager") as mock_rm,
+            patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client),
             patch.object(manager, "_execute_cancel", new_callable=AsyncMock) as mock_exec,
         ):
-            mock_rm.get_client.return_value = mock_client
-
             await manager.request_cancel("run-123", "cancel")
 
             mock_exec.assert_awaited_once_with("run-123", emit_end_event=True)

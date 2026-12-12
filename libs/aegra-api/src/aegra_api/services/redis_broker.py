@@ -25,7 +25,7 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from aegra_api.core.active_runs import RunAttempt, active_attempts
 from aegra_api.core.database import db_manager
-from aegra_api.core.redis_manager import REDIS_OPERATION_TIMEOUT_SECONDS, redis_manager
+from aegra_api.core.redis_manager import redis_manager
 from aegra_api.core.serializers import GeneralSerializer
 from aegra_api.models.enums import RunCancellationAction
 from aegra_api.services.base_broker import REPLAY_RETENTION_SECONDS, BaseBrokerManager, BaseRunBroker
@@ -162,7 +162,7 @@ class RedisRunBroker(BaseRunBroker):
         keys = [self._revision_key, self._cache_key, self._counter_key]
         messages = [_serialize_payload(payload) for payload in payloads]
         try:
-            async with asyncio.timeout(REDIS_OPERATION_TIMEOUT_SECONDS):
+            async with asyncio.timeout(redis_manager.operation_timeout_seconds):
                 for _ in range(_PUT_MAX_ATTEMPTS):
                     current = ""
                     if authorize is not None:
@@ -213,7 +213,7 @@ class RedisRunBroker(BaseRunBroker):
             # Wait for SUBSCRIBE to take effect on its connection, then cover the
             # gap since the caller's replay. Both protocols deduplicate the overlap.
             await pubsub.subscribe(self._channel)
-            ack = await pubsub.get_message(timeout=REDIS_OPERATION_TIMEOUT_SECONDS)
+            ack = await pubsub.get_message(timeout=redis_manager.operation_timeout_seconds)
             if not ack or ack["type"] != "subscribe":
                 raise RedisError("Missing subscription acknowledgment")
             overlap: set[str] = set()
@@ -260,7 +260,7 @@ class RedisRunBroker(BaseRunBroker):
     async def replay(self, last_event_id: str | None) -> list[tuple[str, Any]]:
         try:
             client = redis_manager.get_client()
-            async with asyncio.timeout(REDIS_OPERATION_TIMEOUT_SECONDS):
+            async with asyncio.timeout(redis_manager.operation_timeout_seconds):
                 # redis-py shares LRANGE's signature between sync and async clients.
                 response = client.lrange(self._cache_key, 0, _REPLAY_MAX_EVENTS - 1)
                 raw_messages = await cast(Awaitable[list[str]], response)
@@ -435,7 +435,7 @@ class RedisBrokerManager(BaseBrokerManager):
         )
         try:
             client = redis_manager.get_client()
-            async with asyncio.timeout(REDIS_OPERATION_TIMEOUT_SECONDS):
+            async with asyncio.timeout(redis_manager.operation_timeout_seconds):
                 await client.publish(self._cancel_channel, message)
             logger.info(f"Published {action} command for run {run_id}")
         except (RedisError, TimeoutError) as e:

@@ -28,7 +28,7 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from aegra_api.core.active_runs import RunAttempt, active_attempts, finish_before_cancel
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import _get_session_maker
-from aegra_api.core.redis_manager import REDIS_OPERATION_TIMEOUT_SECONDS, redis_manager
+from aegra_api.core.redis_manager import redis_manager
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.span_enrichment import merge_run_metadata, prepare_run_otel_trace, set_trace_context
 from aegra_api.services.base_executor import BaseExecutor
@@ -126,7 +126,7 @@ class WorkerExecutor(BaseExecutor):
             poll_count += 1
             check_database = poll_count % 2 == 0
             try:
-                async with asyncio.timeout(min(REDIS_OPERATION_TIMEOUT_SECONDS, deadline - loop.time())):
+                async with asyncio.timeout(min(redis_manager.operation_timeout_seconds, deadline - loop.time())):
                     if await client.exists(done_key):
                         return
             except (RedisError, TimeoutError):
