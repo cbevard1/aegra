@@ -119,7 +119,7 @@ async def test_pool_exhaustion_skips_only_the_unverified_token(stream: Stream, m
             for _ in range(pool.max_size):
                 await connections.enter_async_context(pool.connection())
             with monkeypatch.context() as patch, capture_logs() as logs:
-                patch.setattr(type(redis_manager), "operation_timeout_seconds", 0.1)
+                patch.setattr("aegra_api.services.redis_broker.REDIS_OPERATION_TIMEOUT_SECONDS", 0.1)
                 async with asyncio.timeout(2):
                     await stream.token(stream.attempt, "unverified")
             assert any(log.get("stage") == "claim_check" and log["log_level"] == "warning" for log in logs)
@@ -403,8 +403,8 @@ async def test_unresponsive_redis_allows_postgres_completion_and_join(
 
     monkeypatch.setattr(orm, "async_session_maker", None)
     monkeypatch.setattr(stream.redis, "execute_command", blocked)
-    pool = stream.redis.connection_pool
-    monkeypatch.setattr(pool, "connection_kwargs", {**pool.connection_kwargs, "socket_timeout": 0.05})
+    for module in ("redis_broker", "run_completion", "worker_executor"):
+        monkeypatch.setattr(f"aegra_api.services.{module}.REDIS_OPERATION_TIMEOUT_SECONDS", 0.05)
 
     run_id = stream.attempt.run_id
     async with asyncio.timeout(2):

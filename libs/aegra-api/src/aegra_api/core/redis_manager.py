@@ -1,6 +1,5 @@
 """Redis connection manager for the event broker."""
 
-import math
 from urllib.parse import urlparse
 
 import redis.asyncio as aioredis
@@ -17,7 +16,7 @@ logger = structlog.get_logger(__name__)
 
 # A TCP connection can stay open while Redis is paused. Never let a best-effort
 # notification or queue probe block PostgreSQL recovery indefinitely.
-_DEFAULT_OPERATION_TIMEOUT_SECONDS = 5.0
+REDIS_OPERATION_TIMEOUT_SECONDS = 5.0
 
 
 class RedisManager:
@@ -32,13 +31,6 @@ class RedisManager:
         self._client: aioredis.Redis | None = None
         self._blocking_pool: aioredis.ConnectionPool | None = None
         self._blocking_client: aioredis.Redis | None = None
-
-    @property
-    def operation_timeout_seconds(self) -> float:
-        timeout = self._pool.connection_kwargs.get("socket_timeout") if self._pool is not None else None
-        if isinstance(timeout, int | float) and timeout > 0 and math.isfinite(timeout):
-            return timeout
-        return _DEFAULT_OPERATION_TIMEOUT_SECONDS
 
     async def initialize(self) -> None:
         """Create connection pool and verify connectivity."""
@@ -58,9 +50,6 @@ class RedisManager:
             ),
             retry_on_error=[RedisConnectionError, RedisTimeoutError],
         )
-        # Apply the override after from_url because URL parameters take precedence over its kwargs.
-        if settings.redis.REDIS_SOCKET_TIMEOUT_SECONDS is not None:
-            self._pool.connection_kwargs["socket_timeout"] = settings.redis.REDIS_SOCKET_TIMEOUT_SECONDS
         self._client = aioredis.Redis(connection_pool=self._pool)
 
         # BLPOP needs a read timeout longer than its block. No retry: a reissued BLPOP would hide

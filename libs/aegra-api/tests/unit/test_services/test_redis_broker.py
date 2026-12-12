@@ -327,13 +327,11 @@ class TestRedisRunBroker:
         assert events == [("evt-1", ("values", {"a": 1})), ("evt-end", ("end", {"status": "success"}))]
         assert broker.is_finished()
 
-    async def test_redis_url_socket_timeout_bounds_blocked_completion(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_publication_deadline_bounds_blocked_completion(self, monkeypatch: pytest.MonkeyPatch) -> None:
         manager = RedisBrokerManager()
         redis = RedisManager()
-        monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_SOCKET_TIMEOUT_SECONDS", None)
-        monkeypatch.setattr(
-            redis_manager_module.settings.redis, "REDIS_URL", "redis://localhost:1/0?socket_timeout=0.01"
-        )
+        monkeypatch.setattr("aegra_api.services.redis_broker.REDIS_OPERATION_TIMEOUT_SECONDS", 0.01)
+        monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_URL", "redis://localhost:1/0")
         monkeypatch.setattr(Redis, "ping", AsyncMock())
         monkeypatch.setattr("aegra_api.services.redis_broker.redis_manager", redis)
         await redis.initialize()

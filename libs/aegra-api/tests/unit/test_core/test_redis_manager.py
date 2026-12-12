@@ -10,58 +10,11 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 
 from aegra_api.core import redis_manager as redis_manager_module
 from aegra_api.core.redis_manager import RedisManager
-from aegra_api.settings import RedisSettings, settings
+from aegra_api.settings import settings
 
 
 class TestRedisManager:
     """Test RedisManager lifecycle"""
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("query", "expected"),
-        [
-            ("?socket_timeout=7.25", 7.25),
-            ("?socket_timeout=0.25", 0.25),
-            ("", 5.0),
-            ("?socket_timeout=0", 5.0),
-            ("?socket_timeout=-1", 5.0),
-            ("?socket_timeout=nan", 5.0),
-            ("?socket_timeout=inf", 5.0),
-        ],
-    )
-    async def test_operation_timeout_uses_positive_finite_shared_pool_timeout_or_five_seconds(
-        self, monkeypatch: pytest.MonkeyPatch, query: str, expected: float
-    ) -> None:
-        monkeypatch.setenv("REDIS_URL", f"redis://localhost:1/0{query}")
-        monkeypatch.delenv("REDIS_SOCKET_TIMEOUT_SECONDS", raising=False)
-        monkeypatch.setattr(redis_manager_module.settings, "redis", RedisSettings(_env_file=None))
-        manager = RedisManager()
-        monkeypatch.setattr(aioredis.Redis, "ping", AsyncMock())
-        await manager.initialize()
-        try:
-            assert manager.operation_timeout_seconds == expected
-        finally:
-            await manager.close()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("query", ["", "&socket_timeout=0.25", "&socket_timeout=7.25"])
-    async def test_socket_timeout_override_applies_to_shared_pool_and_operation_deadline(
-        self, monkeypatch: pytest.MonkeyPatch, query: str
-    ) -> None:
-        monkeypatch.setenv("REDIS_URL", f"redis://localhost:1/0?socket_connect_timeout=3{query}")
-        monkeypatch.setenv("REDIS_SOCKET_TIMEOUT_SECONDS", "2.5")
-        monkeypatch.setattr(redis_manager_module.settings, "redis", RedisSettings(_env_file=None))
-        monkeypatch.setattr(aioredis.Redis, "ping", AsyncMock())
-        manager = RedisManager()
-        await manager.initialize()
-        try:
-            shared = manager.get_client().connection_pool.make_connection()
-            blocking = manager.get_blocking_client().connection_pool.make_connection()
-            assert shared.socket_timeout == manager.operation_timeout_seconds == 2.5
-            assert shared.socket_connect_timeout == 3
-            assert blocking.socket_timeout == settings.worker.BLOCKING_SOCKET_TIMEOUT_SECONDS
-        finally:
-            await manager.close()
 
     @pytest.mark.asyncio
     async def test_initialize_creates_pool_and_pings(self) -> None:
@@ -154,7 +107,6 @@ class TestRedisManager:
     ) -> None:
         """redis-py lets URL query params override from_url kwargs; socket_timeout=5 or
         retry_on_timeout=true in REDIS_URL must not reintroduce the BLPOP race."""
-        monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_SOCKET_TIMEOUT_SECONDS", None)
         monkeypatch.setattr(
             redis_manager_module.settings.redis,
             "REDIS_URL",
