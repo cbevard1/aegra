@@ -16,7 +16,7 @@ from sqlalchemy import select, update
 
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import _get_session_maker
-from aegra_api.core.redis_manager import redis_manager
+from aegra_api.core.redis_manager import REDIS_OPERATION_TIMEOUT_SECONDS, redis_manager
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.metrics import REAPER_RECOVERED_RUNS
 from aegra_api.services.run_completion import notify_run_completed
@@ -232,8 +232,9 @@ class LeaseReaper:
         """Pending runs gone from the job queue; a queued one is only waiting for a worker (#644)."""
         try:
             client = redis_manager.get_client()
-            queued = set(await client.lrange(settings.worker.WORKER_QUEUE_KEY, 0, -1))  # type: ignore[invalid-await]
-        except RedisError:
+            async with asyncio.timeout(REDIS_OPERATION_TIMEOUT_SECONDS):
+                queued = set(await client.lrange(settings.worker.WORKER_QUEUE_KEY, 0, -1))  # type: ignore[invalid-await]
+        except (RedisError, TimeoutError):
             # Nothing can be pushed either; workers fall back to the Postgres poll.
             logger.warning("Redis unavailable; cannot check stuck pending runs against the queue", run_ids=run_ids)
             return []
@@ -246,11 +247,12 @@ class LeaseReaper:
         pushed: list[str] = []
         try:
             client = redis_manager.get_client()
-            for run_id in run_ids:
-                await client.rpush(queue_key, run_id)  # type: ignore[arg-type]
-                pushed.append(run_id)
-                logger.info("Re-enqueued recovered run", run_id=run_id)
-        except RedisError:
+            async with asyncio.timeout(REDIS_OPERATION_TIMEOUT_SECONDS):
+                for run_id in run_ids:
+                    await client.rpush(queue_key, run_id)  # type: ignore[arg-type]
+                    pushed.append(run_id)
+                    logger.info("Re-enqueued recovered run", run_id=run_id)
+        except (RedisError, TimeoutError):
             logger.warning(
                 "Redis unavailable during re-enqueue; workers will pick up via Postgres poll",
                 run_ids=run_ids[len(pushed) :],

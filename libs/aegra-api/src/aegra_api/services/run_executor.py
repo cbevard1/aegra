@@ -16,7 +16,6 @@ from aegra_api.core.active_runs import RunAttempt, active_runs, executing_runs
 from aegra_api.core.auth_ctx import with_auth_ctx
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.otel import flush_otel_spans
-from aegra_api.services.broker import broker_manager
 from aegra_api.services.event_streaming.native_stream import stream_native_v3_events
 from aegra_api.services.graph_streaming import stream_graph_events
 from aegra_api.services.langgraph_service import create_run_config, create_thread_config, get_langgraph_service
@@ -198,9 +197,9 @@ async def _stream_graph(
         with_auth_ctx(job.user, job.user.permissions),  # type: ignore[arg-type]
     ):
         if job.execution.event_streaming_v2:
-            await _stream_native_v2(job, graph, execution_input, run_config, result)
+            await _stream_native_v2(job, graph, execution_input, run_config, result, attempt=attempt)
         else:
-            await _stream_legacy(job, graph, execution_input, run_config, stream_modes, result)
+            await _stream_legacy(job, graph, execution_input, run_config, stream_modes, result, attempt=attempt)
         if job.behavior.webhook:
             final_state = await _read_final_state(graph, job)
             if final_state is not None:
@@ -216,6 +215,8 @@ async def _stream_legacy(
     run_config: dict[str, Any],
     stream_modes: list[str],
     result: _GraphResult,
+    *,
+    attempt: RunAttempt | None = None,
 ) -> None:
     """Stream via the v1 producer (legacy SSE endpoints)."""
     run_id = job.identity.run_id
@@ -230,8 +231,13 @@ async def _stream_legacy(
         on_checkpoint=lambda _: None,
         on_task_result=lambda _: None,
     ):
-        event_id = await broker_manager.allocate_event_id(run_id)
-        await streaming_service.put_to_broker(run_id, event_id, (event_type, event_data))
+        await streaming_service.put_to_broker(
+            run_id,
+            (event_type, event_data),
+            attempt=attempt,
+            thread_id=job.identity.thread_id,
+            user_id=job.user.identity,
+        )
 
         if isinstance(event_data, dict) and "__interrupt__" in event_data:
             result.has_interrupt = True
@@ -247,6 +253,8 @@ async def _stream_native_v2(
     execution_input: Any,
     run_config: dict[str, Any],
     result: _GraphResult,
+    *,
+    attempt: RunAttempt | None = None,
 ) -> None:
     """Stream via the native v3 protocol producer (Agent Protocol v2).
 
@@ -262,8 +270,9 @@ async def _stream_native_v2(
         context=job.execution.context,
         durability=job.execution.durability,
     ):
-        event_id = await broker_manager.allocate_event_id(run_id)
-        await streaming_service.put_to_broker(run_id, event_id, (method, event))
+        await streaming_service.put_to_broker(
+            run_id, (method, event), attempt=attempt, thread_id=job.identity.thread_id, user_id=job.user.identity
+        )
 
         params = event.get("params", {})
         data = params.get("data")

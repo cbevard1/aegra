@@ -1,8 +1,10 @@
 """Best-effort notifications for the actor that committed the terminal run state."""
 
+import asyncio
+
 import structlog
 
-from aegra_api.core.redis_manager import redis_manager
+from aegra_api.core.redis_manager import REDIS_OPERATION_TIMEOUT_SECONDS, redis_manager
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.settings import settings
@@ -28,12 +30,7 @@ async def notify_run_completed(run_id: str, status: str, *, error_type: str | No
 
 
 async def _signal_end_event(run_id: str, status: str) -> None:
-    broker = broker_manager.get_or_create_broker(run_id)
-    if broker.is_finished():
-        return
-
-    event_id = await broker_manager.allocate_event_id(run_id)
-    await broker.put(event_id, ("end", {"status": status}))
+    await broker_manager.finish(run_id, status)
 
 
 # ------------------------------------------------------------------
@@ -53,6 +50,7 @@ async def _signal_run_done(run_id: str) -> None:
     try:
         client = redis_manager.get_client()
         done_key = f"{settings.redis.REDIS_CHANNEL_PREFIX}done:{run_id}"
-        await client.set(done_key, "1", ex=_DONE_KEY_TTL_SECONDS)
+        async with asyncio.timeout(REDIS_OPERATION_TIMEOUT_SECONDS):
+            await client.set(done_key, "1", ex=_DONE_KEY_TTL_SECONDS)
     except Exception:
         logger.debug("Redis done-key set failed (non-critical)", run_id=run_id)

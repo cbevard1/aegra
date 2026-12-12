@@ -124,11 +124,13 @@ sequenceDiagram
     W->>W: execute_run(job)
 
     loop For each event
-        W->>R: PUBLISH event (SSE)
-        W->>R: RPUSH event (replay buffer)
+        W->>R: Read open stream revision
+        W->>PG: Verify running claim
+        W->>R: Check revision, append to replay and publish atomically
     end
 
     W->>PG: Commit status, output, thread status and release claim together
+    W->>R: Publish terminal events and seal stream
     W->>R: SET aegra:run:done:{id} = 1
     W->>W: semaphore.release()
 ```
@@ -169,9 +171,12 @@ sequenceDiagram
     loop every 10s
         Worker->>DB: UPDATE lease_expires_at = now+30s
     end
-    Worker->>Redis: PUBLISH events to SSE channel
+    Worker->>Redis: Read open stream revision
+    Worker->>DB: Verify running claim for this event
+    Worker->>Redis: Append and publish if the revision still matches
     Redis-->>Client: SSE events
     Worker->>DB: Finalize and release lease WHERE claimed_by=unique_claim_id
+    Worker->>Redis: Publish terminal events and seal stream
     Worker->>Redis: SET done key (TTL 1h)
 
     Note over Reaper: every 15s
@@ -246,6 +251,16 @@ Static graphs and factories must return a graph that supports LangGraph's `copy(
 
 Recovery may repeat a step whose result never reached a checkpoint. A tool call, S3 upload or graph-authored Store write can already have succeeded outside that transaction. Use an idempotency key or a conditional write when repeating an effect could cause harm.
 
+### Streams during takeover
+
+Both streaming protocols keep the run's earlier events within the [replay limits](/guides/streaming#sse-reconnection). For each event, including each token, the worker reads the open Redis revision and then checks its claim in PostgreSQL. A Lua script accepts the event only at that revision, assigns its public ID, updates replay, publishes it and advances the revision atomically.
+
+An event authorized before revocation can still arrive before the replacement's first event. Once the replacement publishes or the stream closes, delayed sends from the old attempt are rejected. The actor that commits the terminal state closes the stream, including when there was no prior output. An error and its end event share one operation.
+
+Stream delivery is best effort. Aegra skips unsafe sends if it cannot verify ownership or run the script. A Redis outage can interrupt delivery even as PostgreSQL recovers or completes the run. Reconnect or query the persisted run status if the final event is missing.
+
+Ordering depends on Redis retaining acknowledged writes. Promoting a lagging replica or restoring an old snapshot can bring back an open revision and break ordering. This cannot restore a revoked PostgreSQL claim. Losing only the script cache is safe because the client reloads the script on demand.
+
 ## Graceful shutdown
 
 On SIGTERM (rolling deploy, pod reschedule, node drain) the executor waits up to `WORKER_DRAIN_TIMEOUT` (default 30s) for in-flight runs to finish. Runs still executing when the window closes are **handed back to the queue**, not finalized: the run is reset to `pending` with its lease cleared and re-enqueued, so another instance resumes it from the last checkpoint — the same guarantee the crash path provides. Clients streaming the run stay connected and pick up events from the resuming worker.
@@ -311,14 +326,17 @@ sequenceDiagram
 
 ## Redis data layout
 
+Use a single writable Redis endpoint. The default Compose setup includes everything needed. For restricted accounts, grant `EVALSHA` and `SCRIPT LOAD` in addition to the commands required for the queue, subscribers and completion signals. The embedded script uses `GET`, `SET`, `TIME`, `INCR`, `RPUSH`, `LTRIM`, `EXPIRE` and `PUBLISH`. Allow read and write access to the keys below and publish and subscribe access to the run and cancel channels. Adjust the prefixes for `REDIS_CHANNEL_PREFIX` and `WORKER_QUEUE_KEY`.
+
 | Key | Purpose | Written by | Read by |
 |:----|:--------|:-----------|:--------|
 | `aegra:jobs` | Job queue (BLPOP) | API (RPUSH) | Worker (BLPOP) |
-| `aegra:run:{run_id}` | SSE live events | Worker (PUBLISH) | API (SUBSCRIBE) |
-| `aegra:run:cache:{run_id}` | SSE replay buffer | Worker (RPUSH) | API (LRANGE) |
-| `aegra:run:counter:{run_id}` | Event sequence counter | Worker (INCR) | API (GET) |
+| `aegra:run:{run_id}` | SSE live events | Broker script (PUBLISH) | API (SUBSCRIBE) |
+| `aegra:run:cache:{run_id}` | SSE replay buffer | Broker script (RPUSH) | API (LRANGE) |
+| `aegra:run:{run_id}:revision` | Open or closed stream revision | Broker script (SET) | Broker script (GET) |
+| `aegra:run:counter:{run_id}` | Event sequence counter | Broker script (INCR) | API (GET) |
 | `aegra:run:cancel` | Cancel commands | API (PUBLISH) | Worker (SUBSCRIBE) |
-| `aegra:run:done:{run_id}` | Completion signal (TTL 1h) | Worker (SET) | API (EXISTS) |
+| `aegra:run:done:{run_id}` | Completion signal (TTL 1h) | Terminal writer (SET) | API (EXISTS) |
 
 ## Configuration
 

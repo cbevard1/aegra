@@ -38,6 +38,15 @@ channel against the replay list, including any events sent after the terminal.
 uv run --package aegra-api pytest libs/aegra-api/tests/e2e/multi_instance/test_takeover_streams.py -v
 ```
 
+For the focused publication races, enable the Redis broker in pytest itself.
+These cases also start a lease reaper against the disposable PostgreSQL database.
+They exercise lost replies, script cache misses, missing or recreated revisions,
+and a terminal event arriving between replay and subscription.
+
+```sh
+REDIS_BROKER_ENABLED=true uv run --package aegra-api pytest libs/aegra-api/tests/e2e/multi_instance/test_stream_order.py -v
+```
+
 ## Reusing the scenario
 
 Use a fresh `tmp_path` per test. In `async with cluster(tmp_path, owner_timeout=60) as servers`,

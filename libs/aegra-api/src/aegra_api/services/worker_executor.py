@@ -24,7 +24,7 @@ from sqlalchemy import and_, or_, select, tuple_, update
 from aegra_api.core.active_runs import RunAttempt, active_attempts, finish_before_cancel
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import _get_session_maker
-from aegra_api.core.redis_manager import redis_manager
+from aegra_api.core.redis_manager import REDIS_OPERATION_TIMEOUT_SECONDS, redis_manager
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.span_enrichment import merge_run_metadata, prepare_run_otel_trace, set_trace_context
 from aegra_api.services.base_executor import BaseExecutor
@@ -117,14 +117,17 @@ class WorkerExecutor(BaseExecutor):
         poll_count = 0
 
         while loop.time() < deadline:
-            try:
-                if await client.exists(done_key):
-                    return
-            except RedisError:
-                pass
-
             poll_count += 1
-            if poll_count % 2 == 0 and await _is_run_terminal(run_id):
+            check_database = poll_count % 2 == 0
+            try:
+                async with asyncio.timeout(min(REDIS_OPERATION_TIMEOUT_SECONDS, deadline - loop.time())):
+                    if await client.exists(done_key):
+                        return
+            except (RedisError, TimeoutError):
+                logger.debug("Done key unavailable, checking PostgreSQL", run_id=run_id)
+                check_database = True
+
+            if check_database and await _is_run_terminal(run_id):
                 return
 
             await asyncio.sleep(2.0)
@@ -520,10 +523,11 @@ async def _requeue_drained_runs(attempts: list[RunAttempt]) -> None:
     pushed = 0
     try:
         client = redis_manager.get_client()
-        for run_id in reset_ids:
-            await client.rpush(settings.worker.WORKER_QUEUE_KEY, run_id)  # type: ignore[arg-type]
-            pushed += 1
-    except RedisError:
+        async with asyncio.timeout(REDIS_OPERATION_TIMEOUT_SECONDS):
+            for run_id in reset_ids:
+                await client.rpush(settings.worker.WORKER_QUEUE_KEY, run_id)  # type: ignore[arg-type]
+                pushed += 1
+    except (RedisError, TimeoutError):
         # Rows are already pending + unclaimed: the stuck-pending reaper or the
         # Postgres poll fallback on a surviving instance picks them up.
         logger.warning(

@@ -6,6 +6,7 @@ from typing import Any
 
 import structlog
 
+from aegra_api.core.active_runs import RunAttempt
 from aegra_api.core.sse import create_error_event
 from aegra_api.models import Run
 from aegra_api.services.broker import broker_manager
@@ -23,63 +24,24 @@ class StreamingService:
     """
 
     def __init__(self) -> None:
-        self.event_counters: dict[str, int] = {}
         self.event_converter = EventConverter()
-
-    def _next_event_counter(self, run_id: str, event_id: str) -> int:
-        """Update and return the next event counter for a run."""
-        try:
-            idx = extract_event_sequence(event_id)
-            current = self.event_counters.get(run_id, 0)
-            if idx > current:
-                self.event_counters[run_id] = idx
-                return idx
-        except ValueError:
-            logger.warning(f"Event counter update failed for event_id: {event_id}")
-        return self.event_counters.get(run_id, 0)
 
     async def put_to_broker(
         self,
         run_id: str,
-        event_id: str,
-        raw_event: Any,
+        raw_event: tuple[str, Any],
+        *,
+        attempt: RunAttempt | None,
+        thread_id: str,
+        user_id: str,
     ) -> None:
-        """Put an event into the run's broker for live consumers and replay storage."""
-        broker = broker_manager.get_or_create_broker(run_id)
-        self._next_event_counter(run_id, event_id)
-        await broker.put(event_id, raw_event)
+        await broker_manager.publish(run_id, raw_event, attempt=attempt, thread_id=thread_id, user_id=user_id)
 
     async def signal_run_cancelled(self, run_id: str) -> None:
-        """Signal that a run was cancelled.
-
-        Uses get_or_create_broker so this works cross-instance: any instance
-        can signal cancellation since the broker is backed by Redis.
-        """
-        broker = broker_manager.get_or_create_broker(run_id)
-        if broker.is_finished():
-            return
-
-        event_id = await broker_manager.allocate_event_id(run_id)
-        await broker.put(event_id, ("end", {"status": "interrupted"}))
-        broker_manager.cleanup_broker(run_id)
+        await broker_manager.finish(run_id, "interrupted")
 
     async def signal_run_error(self, run_id: str, error_message: str, error_type: str = "Error") -> None:
-        """Signal that a run encountered an error.
-
-        Sends a proper 'error' event to the broker followed by an 'end' event.
-        Uses get_or_create_broker so this works cross-instance.
-        """
-        broker = broker_manager.get_or_create_broker(run_id)
-        if broker.is_finished():
-            return
-
-        error_event_id = await broker_manager.allocate_event_id(run_id)
-        error_payload = {"error": error_type, "message": error_message}
-        await broker.put(error_event_id, ("error", error_payload))
-
-        end_event_id = await broker_manager.allocate_event_id(run_id)
-        await broker.put(end_event_id, ("end", {"status": "error"}))
-        broker_manager.cleanup_broker(run_id)
+        await broker_manager.finish(run_id, "error", error={"error": error_type, "message": error_message})
 
     async def stream_run_execution(
         self,
@@ -194,7 +156,6 @@ class StreamingService:
 
     async def cleanup_run(self, run_id: str) -> None:
         """Clean up streaming resources for a run."""
-        self.event_counters.pop(run_id, None)
         broker_manager.cleanup_broker(run_id)
 
     async def _convert_raw_to_sse(self, event_id: str, raw_event: Any) -> str | None:

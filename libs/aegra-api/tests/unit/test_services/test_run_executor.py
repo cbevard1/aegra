@@ -14,6 +14,7 @@ from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, Run
 from aegra_api.models.runs import Durability
 from aegra_api.services import run_executor as run_executor_module
 from aegra_api.services import webhook_delivery
+from aegra_api.services.broker import BrokerManager
 from aegra_api.services.run_completion import _signal_end_event, _signal_run_done
 from aegra_api.services.run_executor import (
     _GraphResult,
@@ -209,10 +210,8 @@ class TestStreamNativeV2InterruptDetection:
         result = _GraphResult()
         with (
             patch.object(run_executor_module, "stream_native_v3_events", _v3_stream(*events)),
-            patch.object(run_executor_module, "broker_manager") as bm,
             patch.object(run_executor_module, "streaming_service") as ss,
         ):
-            bm.allocate_event_id = AsyncMock(return_value="run-1_event_1")
             ss.put_to_broker = AsyncMock()
             await _stream_native_v2(_make_job(), MagicMock(), {"msg": "x"}, {}, result)
         return result.has_interrupt
@@ -242,10 +241,8 @@ class TestStreamNativeV2Output:
         result = _GraphResult()
         with (
             patch.object(run_executor_module, "stream_native_v3_events", _v3_stream(*events)),
-            patch.object(run_executor_module, "broker_manager") as bm,
             patch.object(run_executor_module, "streaming_service") as ss,
         ):
-            bm.allocate_event_id = AsyncMock(return_value="run-1_event_1")
             ss.put_to_broker = AsyncMock()
             await _stream_native_v2(_make_job(), MagicMock(), 6, {}, result)
         return result
@@ -313,40 +310,20 @@ class TestDurabilityForwarding:
 
 
 class TestSignalEndEvent:
-    @pytest.mark.asyncio
-    async def test_publishes_end_event(self) -> None:
-        mock_broker = MagicMock()
-        mock_broker.is_finished.return_value = False
-        mock_broker.put = AsyncMock()
-
-        with patch("aegra_api.services.run_completion.broker_manager") as mock_bm:
-            mock_bm.get_or_create_broker.return_value = mock_broker
-            mock_bm.allocate_event_id = AsyncMock(return_value="run-1_event_5")
-
+    @pytest.mark.parametrize("count", [0, 4])
+    async def test_closes_stream_once_with_or_without_previous_output(self, count: int) -> None:
+        manager = BrokerManager()
+        with patch("aegra_api.services.run_completion.broker_manager", manager):
+            for value in range(count):
+                await manager.publish("run-1", ("values", value), attempt=None, thread_id="thread", user_id="user")
             await _signal_end_event("run-1", "success")
+            await _signal_end_event("run-1", "error")
 
-        mock_broker.put.assert_awaited_once_with("run-1_event_5", ("end", {"status": "success"}))
-
-    @pytest.mark.asyncio
-    async def test_closes_stream_even_without_previous_output(self) -> None:
-        with patch("aegra_api.services.run_completion.broker_manager") as mock_bm:
-            broker = mock_bm.get_or_create_broker.return_value
-            broker.is_finished.return_value = False
-            broker.put = AsyncMock()
-            mock_bm.allocate_event_id = AsyncMock(return_value="run-1_event_1")
-
-            await _signal_end_event("run-1", "success")
-            broker.put.assert_awaited_once_with("run-1_event_1", ("end", {"status": "success"}))
-
-    @pytest.mark.asyncio
-    async def test_noop_when_broker_is_finished(self) -> None:
-        mock_broker = MagicMock()
-        mock_broker.is_finished.return_value = True
-
-        with patch("aegra_api.services.run_completion.broker_manager") as mock_bm:
-            mock_bm.get_or_create_broker.return_value = mock_broker
-
-            await _signal_end_event("run-1", "success")
+        broker = manager.get_or_create_broker("run-1")
+        replay = await broker.replay(None)
+        assert broker.is_finished()
+        assert len(replay) == count + 1
+        assert replay[-1] == (f"run-1_event_{count + 1}", ("end", {"status": "success"}))
 
 
 class TestSignalRunDone:
@@ -1014,12 +991,10 @@ class TestStreamGraphResult:
             patch.object(run_executor_module, "get_langgraph_service", return_value=mock_service),
             patch.object(run_executor_module, "stream_graph_events", _events),
             patch.object(run_executor_module, "with_auth_ctx") as mock_auth,
-            patch.object(run_executor_module, "broker_manager") as bm,
             patch.object(run_executor_module, "streaming_service") as ss,
         ):
             mock_auth.return_value.__aenter__ = AsyncMock(return_value=None)
             mock_auth.return_value.__aexit__ = AsyncMock(return_value=False)
-            bm.allocate_event_id = AsyncMock(return_value="run-1_event_1")
             ss.put_to_broker = AsyncMock()
             if error is None:
                 await run_executor_module._stream_graph(job, result)
