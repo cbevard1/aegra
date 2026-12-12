@@ -330,6 +330,7 @@ class TestRedisRunBroker:
     async def test_redis_url_socket_timeout_bounds_blocked_completion(self, monkeypatch: pytest.MonkeyPatch) -> None:
         manager = RedisBrokerManager()
         redis = RedisManager()
+        monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_SOCKET_TIMEOUT_SECONDS", None)
         monkeypatch.setattr(
             redis_manager_module.settings.redis, "REDIS_URL", "redis://localhost:1/0?socket_timeout=0.01"
         )

@@ -281,7 +281,9 @@ For each event, including each token, the worker reads the open Redis revision a
 A Lua script accepts the event only at that revision, assigns its public ID, updates replay, publishes it and advances the revision atomically.
 
 The Redis revision read, PostgreSQL ownership check, script execution and all retries share one publication deadline.
-Aegra uses [`socket_timeout` in `REDIS_URL`](/reference/environment-variables#redis) or falls back to 5 seconds.
+By default, the deadline follows `socket_timeout` in `REDIS_URL`.
+Set [`REDIS_SOCKET_TIMEOUT_SECONDS`](/reference/environment-variables#redis) to override both the shared pool's socket timeout and the deadline.
+Without a positive, finite timeout, the deadline alone defaults to 5 seconds.
 
 An event authorized before revocation can still arrive before the replacement's first event.
 Once the replacement publishes or the stream closes, delayed sends from the old attempt are rejected.
@@ -391,6 +393,7 @@ All worker settings are configured via environment variables. See the [environme
 |:---------|:--------|:------------|
 | `REDIS_BROKER_ENABLED` | `false` | Enable Redis workers and broker |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URL |
+| `REDIS_SOCKET_TIMEOUT_SECONDS` | — | Overrides `socket_timeout` in `REDIS_URL` for the shared pool and operation deadlines. Must be a positive, finite number of seconds |
 | `WORKER_COUNT` | `3` | Worker loops per instance |
 | `N_JOBS_PER_WORKER` | `10` | Concurrent runs per worker loop |
 | `BG_JOB_TIMEOUT_SECS` | `3600` | Max execution time per run (1 hour) |

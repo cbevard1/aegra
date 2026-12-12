@@ -342,6 +342,7 @@ class RedisSettings(EnvBase):
 
     REDIS_BROKER_ENABLED: bool = False
     REDIS_URL: str = "redis://localhost:6379/0"
+    REDIS_SOCKET_TIMEOUT_SECONDS: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     REDIS_CHANNEL_PREFIX: str = "aegra:run:"
     REDIS_MAX_CONNECTIONS: int = 250
     # PING pooled connections idle longer than this (seconds) before reuse, so

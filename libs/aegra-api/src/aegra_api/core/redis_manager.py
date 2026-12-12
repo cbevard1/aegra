@@ -58,6 +58,9 @@ class RedisManager:
             ),
             retry_on_error=[RedisConnectionError, RedisTimeoutError],
         )
+        # Apply the override after from_url because URL parameters take precedence over its kwargs.
+        if settings.redis.REDIS_SOCKET_TIMEOUT_SECONDS is not None:
+            self._pool.connection_kwargs["socket_timeout"] = settings.redis.REDIS_SOCKET_TIMEOUT_SECONDS
         self._client = aioredis.Redis(connection_pool=self._pool)
 
         # BLPOP needs a read timeout longer than its block. No retry: a reissued BLPOP would hide

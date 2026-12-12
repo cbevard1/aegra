@@ -559,7 +559,14 @@ class TestMultiHostDatabaseURL:
 
 
 class TestRedisSettingsValidation:
-    """Test that Redis resilience settings cannot enable unbounded retries."""
+    """Validate Redis timeouts and retry limits at startup."""
+
+    @pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
+    def test_rejects_invalid_socket_timeout(self, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+        monkeypatch.setenv("REDIS_SOCKET_TIMEOUT_SECONDS", value)
+
+        with pytest.raises(ValidationError, match="REDIS_SOCKET_TIMEOUT_SECONDS"):
+            RedisSettings(_env_file=None)
 
     @pytest.mark.parametrize(
         "setting_name",
