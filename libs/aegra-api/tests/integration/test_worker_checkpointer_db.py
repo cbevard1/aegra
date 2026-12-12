@@ -1,7 +1,6 @@
 """Exercise both orders of worker writes and recovery on independent PostgreSQL sessions."""
 
 import asyncio
-import os
 import threading
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -21,14 +20,11 @@ from psycopg_pool import AsyncConnectionPool
 
 from aegra_api.core.active_runs import RunAttempt
 from aegra_api.core.database import db_manager
-from aegra_api.core.migrations import run_migrations_async
 from aegra_api.models.auth import User
 from aegra_api.services.graph_factory import classify_factory, clear_factory_registry
 from aegra_api.services.langgraph_service import LangGraphService
 from aegra_api.services.worker_checkpointer import WorkerCheckpointer
 from aegra_api.settings import settings
-
-pytestmark = [pytest.mark.e2e, pytest.mark.prod_only]
 
 
 class PausedSerializer(JsonPlusSerializer):
@@ -69,22 +65,17 @@ class Claim:
 
 
 @pytest.fixture
-async def claim() -> AsyncIterator[Claim]:
-    if not os.environ.get("DATABASE_URL"):
-        raise RuntimeError("Set dedicated test DATABASE_URL")
-    await run_migrations_async()
+async def claim(worker_db: psycopg.AsyncConnection) -> AsyncIterator[Claim]:
+    db = worker_db
     thread_id = str(uuid4())
     attempt = RunAttempt(str(uuid4()), "worker")
-    async with (
-        await psycopg.AsyncConnection.connect(settings.db.database_url_sync, autocommit=True) as db,
-        AsyncConnectionPool[psycopg.AsyncConnection[DictRow]](
-            settings.db.database_url_sync,
-            min_size=1,
-            max_size=1,
-            kwargs={"autocommit": True, "row_factory": dict_row, "prepare_threshold": None},
-            open=False,
-        ) as pool,
-    ):
+    async with AsyncConnectionPool[psycopg.AsyncConnection[DictRow]](
+        settings.db.database_url_sync,
+        min_size=1,
+        max_size=1,
+        kwargs={"autocommit": True, "row_factory": dict_row, "prepare_threshold": None},
+        open=False,
+    ) as pool:
         saver = AsyncPostgresSaver(pool)
         await saver.setup()
         await db.execute("INSERT INTO thread (thread_id, user_id) VALUES (%s, 'owner')", (thread_id,))

@@ -13,19 +13,22 @@ import psycopg
 import pytest
 from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 from structlog.testing import capture_logs
 
 from aegra_api.core import orm
 from aegra_api.core.active_runs import RunAttempt
 from aegra_api.core.database import db_manager
-from aegra_api.core.migrations import run_migrations_async
 from aegra_api.core.redis_manager import redis_manager
 from aegra_api.services.lease_reaper import LeaseReaper
 from aegra_api.services.redis_broker import RedisBrokerManager
 from aegra_api.services.run_completion import notify_run_completed
 from aegra_api.settings import settings
 
-pytestmark = [pytest.mark.e2e, pytest.mark.prod_only]
+pytestmark = pytest.mark.skipif(
+    not os.environ.get("REDIS_URL") or not settings.redis.REDIS_BROKER_ENABLED,
+    reason="Set REDIS_URL and REDIS_BROKER_ENABLED=true for stream tests",
+)
 
 
 @dataclass
@@ -73,15 +76,18 @@ class Stream:
 
 
 @pytest.fixture
-async def stream() -> AsyncIterator[Stream]:
-    if not os.environ.get("DATABASE_URL") or not os.environ.get("REDIS_URL") or not settings.redis.REDIS_BROKER_ENABLED:
-        raise RuntimeError("Set dedicated DATABASE_URL and REDIS_URL and enable REDIS_BROKER_ENABLED")
-    await run_migrations_async()
-    await db_manager.initialize()
-    await redis_manager.initialize()
+async def stream(worker_db: psycopg.AsyncConnection) -> AsyncIterator[Stream]:
+    db = worker_db
+    try:
+        async with asyncio.timeout(3):
+            await redis_manager.initialize()
+    except (RedisConnectionError, RedisTimeoutError, TimeoutError):
+        await redis_manager.close()
+        pytest.skip("Redis test server is unavailable")
     thread_id = str(uuid4())
     attempt = RunAttempt(str(uuid4()), "worker")
-    async with await psycopg.AsyncConnection.connect(settings.db.database_url_sync, autocommit=True) as db:
+    try:
+        await db_manager.initialize()
         await db.execute("INSERT INTO thread (thread_id, user_id) VALUES (%s, 'owner')", (thread_id,))
         try:
             await db.execute(
@@ -92,8 +98,9 @@ async def stream() -> AsyncIterator[Stream]:
             yield Stream(attempt, thread_id, db, redis_manager.get_client(), RedisBrokerManager())
         finally:
             await db.execute("DELETE FROM thread WHERE thread_id=%s", (thread_id,))
-            await redis_manager.close()
-            await db_manager.close()
+    finally:
+        await redis_manager.close()
+        await db_manager.close()
 
 
 async def test_each_token_needs_a_current_claim_even_before_replacement(stream: Stream) -> None:
