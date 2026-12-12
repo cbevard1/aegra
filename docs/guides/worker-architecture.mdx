@@ -3,7 +3,7 @@ title: "Worker architecture"
 description: "How Aegra dispatches, executes, and recovers agent runs at scale."
 ---
 
-Aegra uses a worker-based execution model for production deployments. Runs are dispatched through a Redis job queue and executed by concurrent asyncio workers across any number of instances. Lease-based crash recovery lets another worker take over a run if an instance dies mid-execution.
+Aegra uses a worker-based execution model for production deployments. Runs are dispatched through a Redis job queue and executed by concurrent asyncio workers across any number of instances. Lease-based crash recovery ensures no run is lost, even if an instance dies mid-execution.
 
 In dev mode (`aegra dev`), none of this is needed — runs execute as simple in-process asyncio tasks.
 
