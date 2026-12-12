@@ -5,6 +5,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from langgraph.config import get_stream_writer
 from langgraph.graph import StateGraph
 
 
@@ -21,6 +22,8 @@ async def begin(state: State) -> dict[str, int]:
 
 async def finish(state: State) -> dict[str, int]:
     pid = os.getpid()
+    writer = get_stream_writer()
+    writer({"entered": pid})
     Path(f"{pid}.entered").touch()
     try:
         async with asyncio.timeout(90):
@@ -29,6 +32,7 @@ async def finish(state: State) -> dict[str, int]:
     finally:
         # Cancellation also proves the stopped process actually ran again.
         Path(f"{pid}.left").touch()
+    writer({"left": pid})
     return {"finished_by": pid}
 
 

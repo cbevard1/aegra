@@ -27,6 +27,17 @@ PostgreSQL lock, rollback, idle timeout and same-worker reclaim cases.
 uv run --package aegra-api pytest libs/aegra-api/tests/e2e/multi_instance/test_checkpoint_takeover.py libs/aegra-api/tests/e2e/multi_instance/test_worker_checkpointer.py -v
 ```
 
+## Live delivery and replay
+
+Follow a v1 and a v2 run through takeover, then reconnect with a cursor
+observed before the handoff. The tests resume A both during B's second step
+and after B completes. They compare the SDK results and check the full Redis
+channel against the replay list, including any events sent after the terminal.
+
+```sh
+uv run --package aegra-api pytest libs/aegra-api/tests/e2e/multi_instance/test_takeover_streams.py -v
+```
+
 ## Reusing the scenario
 
 Use a fresh `tmp_path` per test. In `async with cluster(tmp_path, owner_timeout=60) as servers`,
