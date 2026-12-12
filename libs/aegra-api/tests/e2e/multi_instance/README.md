@@ -18,6 +18,15 @@ the HTTP requests and uses a longer timeout so its waiters stay open when A's
 deadline passes. Only the child processes receive signals. The context manager
 resumes A on every exit, including failed assertions, and shuts down both servers.
 
+## Checkpoint recovery
+
+Run the completed-run takeover test in sync, async and exit modes, then the
+PostgreSQL lock, rollback, idle timeout and same-worker reclaim cases.
+
+```sh
+uv run --package aegra-api pytest libs/aegra-api/tests/e2e/multi_instance/test_checkpoint_takeover.py libs/aegra-api/tests/e2e/multi_instance/test_worker_checkpointer.py -v
+```
+
 ## Reusing the scenario
 
 Use a fresh `tmp_path` per test. In `async with cluster(tmp_path, owner_timeout=60) as servers`,

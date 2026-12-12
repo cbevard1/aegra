@@ -232,9 +232,19 @@ The run keeps its public ID across retries. Each worker acquisition stores a new
 
 A worker stops the affected attempt as soon as it confirms a mismatch. It retries transient renewal errors within the last confirmed lease window. A blocked renewal also has a deadline. If the worker still cannot confirm ownership, it stops locally and leaves the lease in place for recovery.
 
-The actor that commits the final state also reports the outcome, closes the stream and wakes waiters. A handoff leaves the stream open. The final transaction updates the thread only if no other run is active. A step may execute again, so make external effects such as tool calls and Store writes safe to repeat.
+The actor that commits the final state also reports the outcome, closes the stream and wakes waiters. A handoff leaves the stream open. The final transaction updates the thread only if no other run is active.
 
 **Rolling upgrades** use the existing schema and deployment settings. Older workers can still write without checking the unique claim. Full protection starts after all old workers have drained or stopped.
+
+### Checkpoints during takeover
+
+In all [durability modes](/guides/threads-and-state#checkpoint-durability), every checkpoint and pending write checks the running claim under a shared lock on the run row. The LangGraph saver uses the same PostgreSQL connection and transaction for the write. A write that locks first can commit before recovery. Once recovery revokes the claim, a resumed worker cannot add checkpoints or pending writes, even before another worker picks up the run.
+
+Each write sets a transaction-local `idle_in_transaction_session_timeout` of `LEASE_DURATION_SECONDS` or the database's shorter enabled limit. If a worker pauses while holding the lock, PostgreSQL can terminate the idle transaction and the reaper can recover the run. The setting leaves later pool users unaffected.
+
+Static graphs and factories must return a graph that supports LangGraph's `copy(update=...)` and uses the checkpointer Aegra installs on the copy. A worker fails the run before the first node if the copy fails, ignores the saver or overrides it through `__pregel_checkpointer`. Local execution and API state edits still use the ordinary LangGraph saver.
+
+Recovery may repeat a step whose result never reached a checkpoint. A tool call, S3 upload or graph-authored Store write can already have succeeded outside that transaction. Use an idempotency key or a conditional write when repeating an effect could cause harm.
 
 ## Graceful shutdown
 
@@ -344,6 +354,7 @@ All worker settings are configured via environment variables. See the [environme
 | `services/run_executor.py` | Shared execution logic (used by both executors) |
 | `services/run_status.py` | Database status updates |
 | `services/run_preparation.py` | Run creation (validate, persist, submit) |
+| `services/worker_checkpointer.py` | Guards worker checkpoint and pending writes in PostgreSQL |
 | `services/lease_reaper.py` | Background task recovering crashed worker runs |
 | `services/broker.py` | In-memory broker + factory |
 | `services/redis_broker.py` | Redis pub/sub broker for SSE |

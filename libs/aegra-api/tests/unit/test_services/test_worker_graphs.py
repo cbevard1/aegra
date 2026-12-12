@@ -1,0 +1,83 @@
+"""The production path must fail before executing an unprotected graph."""
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.graph import START, StateGraph
+from langgraph.pregel import Pregel
+from psycopg import AsyncConnection
+from psycopg.rows import DictRow
+from psycopg_pool import AsyncConnectionPool
+
+from aegra_api.core.active_runs import RunAttempt
+from aegra_api.core.database import db_manager
+from aegra_api.models.auth import User
+from aegra_api.services.graph_factory import classify_factory, clear_factory_registry
+from aegra_api.services.langgraph_service import LangGraphService
+
+
+@pytest.fixture(params=["static", "factory"])
+def service(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[LangGraphService]:
+    instance = LangGraphService()
+    instance._graph_registry["test"] = {"file_path": "test.py", "export_name": "graph"}
+    pool = AsyncConnectionPool[AsyncConnection[DictRow]](open=False)
+    monkeypatch.setattr(db_manager, "get_checkpointer", lambda: AsyncPostgresSaver(pool))
+    monkeypatch.setattr(db_manager, "get_store", lambda: None)
+    if request.param == "factory":
+
+        def factory(config: dict[str, Any]) -> Pregel:
+            return instance._base_graph_cache["test"]
+
+        classify_factory(factory, "test")
+        instance._graph_factories["test"] = factory
+    try:
+        yield instance
+    finally:
+        clear_factory_registry("test")
+
+
+@pytest.mark.parametrize("problem", ["copy_failure", "ignored_update", "bound_saver", "root_override"])
+async def test_unsafe_worker_graph_never_runs_a_node(
+    service: LangGraphService, problem: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @dataclass
+    class State:
+        value: str
+
+    calls: list[State] = []
+
+    def node(state: State) -> State:
+        calls.append(state)
+        return state
+
+    builder = StateGraph(State)
+    builder.add_node("node", node)
+    builder.add_edge(START, "node")
+    graph = builder.compile()
+    if problem == "copy_failure":
+
+        def unsupported(*, update: dict[str, Any]) -> Pregel:
+            raise TypeError("Cannot copy")
+
+        monkeypatch.setattr(graph, "copy", unsupported)
+    elif problem == "ignored_update":
+        monkeypatch.setattr(graph, "copy", lambda update: graph)
+    elif problem == "bound_saver":
+        graph = graph.with_config(configurable={"__pregel_checkpointer": InMemorySaver()})
+    else:
+        graph = graph.with_config(__pregel_checkpointer=InMemorySaver())
+
+    service._base_graph_cache["test"] = graph
+    config = {"configurable": {"thread_id": "thread"}}
+    with pytest.raises(RuntimeError, match="worker checkpointer"):
+        async with service.get_graph(
+            "test", user=User(identity="owner"), config=config, attempt=RunAttempt("run", "worker")
+        ) as loaded:
+            await loaded.ainvoke({"value": "input"}, config=RunnableConfig(configurable=config["configurable"]))
+    assert calls == []
+    assert graph.checkpointer is None
