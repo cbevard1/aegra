@@ -9,6 +9,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
 from langgraph.pregel import Pregel
 from psycopg import AsyncConnection
 from psycopg.rows import DictRow
@@ -41,7 +42,7 @@ def service(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> 
         clear_factory_registry("test")
 
 
-@pytest.mark.parametrize("problem", ["copy_failure", "ignored_update", "bound_saver", "root_override"])
+@pytest.mark.parametrize("problem", ["copy_failure", "ignored_update", "bound_saver", "root_override", "custom_resolver"])
 async def test_unsafe_worker_graph_never_runs_a_node(
     service: LangGraphService, problem: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -69,8 +70,15 @@ async def test_unsafe_worker_graph_never_runs_a_node(
         monkeypatch.setattr(graph, "copy", lambda update: graph)
     elif problem == "bound_saver":
         graph = graph.with_config(configurable={"__pregel_checkpointer": InMemorySaver()})
-    else:
+    elif problem == "root_override":
         graph = graph.with_config(__pregel_checkpointer=InMemorySaver())
+    else:
+
+        class CustomGraph(CompiledStateGraph):
+            def _resolve_checkpointer(self, config: RunnableConfig) -> InMemorySaver:
+                return InMemorySaver()
+
+        graph = CustomGraph(**vars(graph))
 
     service._base_graph_cache["test"] = graph
     config = {"configurable": {"thread_id": "thread"}}

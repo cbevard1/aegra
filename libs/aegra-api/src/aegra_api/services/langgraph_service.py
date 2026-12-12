@@ -119,7 +119,7 @@ def _bind_persistence(
         if worker or not factory:
             update["config"] = _copy_graph_config(graph.config)
         bound = graph.copy(update=update)
-    except Exception as exc:
+    except (AttributeError, TypeError, ValueError, RuntimeError, copy.Error) as exc:
         if worker:
             raise RuntimeError(f"Graph '{graph_id}' cannot install the worker checkpointer") from exc
         logger.warning(
@@ -133,6 +133,14 @@ def _bind_persistence(
     if worker:
         if bound is graph or not isinstance(bound, Pregel) or bound.checkpointer is not checkpointer:
             raise RuntimeError(f"Graph '{graph_id}' did not retain the worker checkpointer on a fresh copy")
+        # A custom resolver can ignore the injected saver or change it between a
+        # preflight check and invocation. Require LangGraph's own selection path.
+        if (
+            type(bound)._defaults is not Pregel._defaults
+            or type(bound)._resolve_checkpointer is not Pregel._resolve_checkpointer
+            or type(bound)._apply_checkpointer_allowlist is not Pregel._apply_checkpointer_allowlist
+        ):
+            raise RuntimeError(f"Graph '{graph_id}' overrides worker checkpointer selection")
         # LangGraph gives a parent graph's configurable override precedence over
         # graph.checkpointer. Root shorthand is also folded into configurable.
         for source in (bound.config, config):
