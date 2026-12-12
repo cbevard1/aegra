@@ -208,6 +208,31 @@ async def test_lost_redis_reply_does_not_duplicate_an_accepted_event(
     assert events == ([["messages", "first"], ["messages", "second"]] if reply != "lost" else [["messages", "first"]])
 
 
+async def test_terminal_winner_closes_stream_even_if_revision_expires_before_append(
+    stream: Stream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id = stream.attempt.run_id
+    execute = stream.redis.execute_command
+    expired = False
+
+    async def expire_before_commit(command: str, *args: Any, **kwargs: Any) -> Any:
+        nonlocal expired
+        if command == "EVALSHA" and not expired and any(str(arg).startswith("!") for arg in args):
+            expired = await stream.redis.expire(f"{stream.channel}:revision", 0)
+            await execute(command, *args, **kwargs)
+            raise RedisConnectionError("terminal reply lost")
+        return await execute(command, *args, **kwargs)
+
+    async with stream.observe() as events:
+        await stream.token(stream.attempt, "early")
+        await stream.db.execute("UPDATE runs SET status='success', claimed_by=NULL WHERE run_id=%s", (run_id,))
+        monkeypatch.setattr(stream.redis, "execute_command", expire_before_commit)
+        await notify_run_completed(run_id, "success")
+
+    assert expired
+    assert events == [["messages", "early"], ["end", {"status": "success"}]]
+
+
 async def test_live_subscription_catches_terminal_committed_after_replay(stream: Stream) -> None:
     run_id = stream.attempt.run_id
     reader = RedisBrokerManager().get_or_create_broker(run_id)

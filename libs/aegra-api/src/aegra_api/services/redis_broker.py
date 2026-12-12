@@ -13,7 +13,7 @@ import contextlib
 import json
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import psycopg
@@ -62,11 +62,14 @@ if #ARGV == 2 then
     return current
 end
 
-if not current then return -1 end
-local head = string.match(current, '^[^/]+')
+-- The database winner can close any open or expired stream. Ordinary
+-- events must still match the revision read before authorization.
+local terminal = string.sub(token, 1, 1) == '!'
+if not current and not terminal then return -1 end
+local head = current and string.match(current, '^[^/]+') or ''
 if head == token then return 1 end
-if string.sub(current, 1, 1) == '!' then return -1 end
-if current ~= ARGV[3] then
+if string.sub(head, 1, 1) == '!' then return -1 end
+if not terminal and current ~= ARGV[3] then
     -- The driver may have retried a successful append after a lost reply.
     -- Only a different direct successor proves this token never won.
     if string.match(current, '/(.+)$') == string.match(ARGV[3], '^[^/]+') then return 0 end
@@ -161,9 +164,11 @@ class RedisRunBroker(BaseRunBroker):
         try:
             async with asyncio.timeout(REDIS_OPERATION_TIMEOUT_SECONDS):
                 for _ in range(_PUT_MAX_ATTEMPTS):
-                    current = await script(keys=keys, args=[_REPLAY_TTL_SECONDS, uuid4().hex])
-                    if current.startswith("!") or (authorize is not None and not await authorize()):
-                        return
+                    current = ""
+                    if authorize is not None:
+                        current = await script(keys=keys, args=[_REPLAY_TTL_SECONDS, uuid4().hex])
+                        if current.startswith("!") or not await authorize():
+                            return
                     args: list[str | int] = [
                         _REPLAY_TTL_SECONDS,
                         ("!" if terminal else "") + uuid4().hex,
@@ -256,7 +261,9 @@ class RedisRunBroker(BaseRunBroker):
         try:
             client = redis_manager.get_client()
             async with asyncio.timeout(REDIS_OPERATION_TIMEOUT_SECONDS):
-                raw_messages = await client.lrange(self._cache_key, 0, _REPLAY_MAX_EVENTS - 1)  # type: ignore[invalid-await]
+                # redis-py shares LRANGE's signature between sync and async clients.
+                response = client.lrange(self._cache_key, 0, _REPLAY_MAX_EVENTS - 1)
+                raw_messages = await cast(Awaitable[list[str]], response)
         except (RedisError, TimeoutError) as e:
             logger.error(f"Redis replay failed for run {self.run_id}: {e}")
             return []

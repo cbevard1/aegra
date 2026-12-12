@@ -47,6 +47,26 @@ and a terminal event arriving between replay and subscription.
 REDIS_BROKER_ENABLED=true uv run --package aegra-api pytest libs/aegra-api/tests/e2e/multi_instance/test_stream_order.py -v
 ```
 
+### Verify recovery with Redis paused
+
+Use two local production instances and a **dedicated, disposable Redis
+container**. Pausing Redis affects every database on that server. Configure a
+short lease (4 seconds), a 1-second heartbeat, reaper and PostgreSQL poll, and
+at least two execution slots per worker. Use the stress test graph with three
+one-second steps per run and sync durability.
+
+1. Submit two runs, one per protocol. Check `runs.claimed_by` for distinct
+   worker processes and wait for each thread's first committed step.
+2. Inside a `try` block, run `docker pause <test-redis>` and kill only one
+   owner process. Poll PostgreSQL until its run returns to pending and the
+   surviving worker acquires it with a fresh claim.
+3. Before restoring Redis, require both rows to show `success`, three completed
+   steps, a cleared claim and lease, and an idle thread. Check the API results
+   and open joins too. Allow time for bounded Redis calls to time out. Live
+   events may be missing.
+4. Always run `docker unpause <test-redis>` in `finally`, including on an
+   assertion failure or timeout, then stop the test servers.
+
 ## Reusing the scenario
 
 Use a fresh `tmp_path` per test. In `async with cluster(tmp_path, owner_timeout=60) as servers`,
