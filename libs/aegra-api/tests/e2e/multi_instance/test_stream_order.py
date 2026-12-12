@@ -129,9 +129,42 @@ async def test_pool_exhaustion_skips_only_the_unverified_token(stream: Stream, m
     assert events == [["messages", "before"], ["messages", "after"]]
 
 
+async def test_remembered_revision_skips_only_the_read_and_recovers_after_expiry(
+    stream: Stream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execute = stream.redis.execute_command
+    fetch = psycopg.AsyncCursor.fetchone
+    stages: list[str] = []
+
+    async def record_script(command: str, *args: Any, **kwargs: Any) -> Any:
+        result = await execute(command, *args, **kwargs)
+        if command == "EVALSHA":
+            stages.append("read" if isinstance(result, str) else "append")
+        return result
+
+    async def record_check(cursor: psycopg.AsyncCursor) -> Any:
+        stages.append("check")
+        return await fetch(cursor)
+
+    monkeypatch.setattr(stream.redis, "execute_command", record_script)
+    monkeypatch.setattr(psycopg.AsyncCursor, "fetchone", record_check)
+    async with stream.observe() as events:
+        await stream.token(stream.attempt, "first")
+        assert stages == ["read", "check", "append"]
+        stages.clear()
+        await stream.token(stream.attempt, "second")
+        assert stages == ["check", "append"]
+        stages.clear()
+        assert await stream.redis.expire(f"{stream.channel}:revision", 0)
+        await stream.token(stream.attempt, "third")
+        assert stages == ["check", "append", "read", "check", "append"]
+    assert events == [["messages", value] for value in ("first", "second", "third")]
+
+
+@pytest.mark.parametrize("warm", [False, True])
 @pytest.mark.parametrize("first", ["original", "replacement", "terminal", "expired", "recreated"])
 async def test_authorized_token_cannot_follow_replacement(
-    stream: Stream, monkeypatch: pytest.MonkeyPatch, first: str
+    stream: Stream, monkeypatch: pytest.MonkeyPatch, first: str, warm: bool
 ) -> None:
     original = stream.attempt
     replacement = RunAttempt(original.run_id, original.worker_name)
@@ -151,8 +184,10 @@ async def test_authorized_token_cannot_follow_replacement(
             await delayed
         return result
 
-    monkeypatch.setattr(psycopg.AsyncCursor, "fetchone", hold_result)
     async with stream.observe() as events:
+        if warm:
+            await stream.token(original, "early")
+        monkeypatch.setattr(psycopg.AsyncCursor, "fetchone", hold_result)
         delayed = asyncio.create_task(stream.token(original, "old"))
         await checked.wait()
         await stream.revoke()
@@ -176,6 +211,11 @@ async def test_authorized_token_cannot_follow_replacement(
         release.set()
         await delayed
 
+    if warm:
+        assert events.pop(0) == ["messages", "early"]
+        if first == "replacement":
+            assert original.lost
+            assert replacement.stream_revision == await stream.redis.get(f"{stream.channel}:revision")
     if first == "terminal":
         assert events == [
             ["error", {"error": "TimeoutError", "message": "TimeoutError: execution failed"}],
@@ -213,9 +253,10 @@ async def test_terminal_winner_closes_empty_stream(stream: Stream, status: str, 
     assert [event for _, event in events] == expected
 
 
+@pytest.mark.parametrize("warm", [False, True])
 @pytest.mark.parametrize("reply", ["lost", "advanced", "driver_retry"])
 async def test_lost_redis_reply_does_not_duplicate_an_accepted_event(
-    stream: Stream, monkeypatch: pytest.MonkeyPatch, reply: str
+    stream: Stream, monkeypatch: pytest.MonkeyPatch, reply: str, warm: bool
 ) -> None:
     execute = stream.redis.execute_command
     dropped = False
@@ -232,10 +273,14 @@ async def test_lost_redis_reply_does_not_duplicate_an_accepted_event(
             raise RedisConnectionError("reply lost")
         return result
 
-    monkeypatch.setattr(stream.redis, "execute_command", lose_reply)
     async with stream.observe() as events:
+        if warm:
+            await stream.token(stream.attempt, "early")
+        monkeypatch.setattr(stream.redis, "execute_command", lose_reply)
         await stream.token(stream.attempt, "first")
     assert dropped
+    if warm:
+        assert events.pop(0) == ["messages", "early"]
     assert events == ([["messages", "first"], ["messages", "second"]] if reply != "lost" else [["messages", "first"]])
 
 

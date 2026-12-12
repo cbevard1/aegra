@@ -282,7 +282,8 @@ Use an idempotency key or a conditional write when repeating an effect could cau
 ### Streams during takeover
 
 Both streaming protocols keep the run's earlier events within the [replay limits](/guides/streaming#sse-reconnection).
-For each event, including each token, the worker reads the open Redis revision and then checks its claim in PostgreSQL.
+For each event, including each token, the worker checks its claim in PostgreSQL after observing the open Redis revision.
+An attempt can reuse the revision its last successful write installed. If that revision expires or another writer wins a direct conflict, it reads the revision and checks its claim again.
 Each check borrows a connection from the same LangGraph pool used for checkpoints and Store operations.
 A Lua script accepts the event only at that revision, assigns its public ID, updates replay, publishes it and advances the revision atomically.
 

@@ -70,10 +70,10 @@ local head = current and string.match(current, '^[^/]+') or ''
 if head == token then return 1 end
 if string.sub(head, 1, 1) == '!' then return -1 end
 if not terminal and current ~= ARGV[3] then
-    -- The driver may have retried a successful append after a lost reply.
     -- Only a different direct successor proves this token never won.
+    -- A later revision can hide a lost reply. Never retry that event at a new revision.
     if string.match(current, '/(.+)$') == string.match(ARGV[3], '^[^/]+') then return 0 end
-    return -1
+    return -2
 end
 
 local channel, prefix, limit = ARGV[4], ARGV[5], tonumber(ARGV[6])
@@ -153,6 +153,7 @@ class RedisRunBroker(BaseRunBroker):
         payloads: list[tuple[str, Any]],
         *,
         authorize: Callable[[], Awaitable[bool]] | None,
+        attempt: RunAttempt | None = None,
         resumable: bool = True,
     ) -> None:
         terminal = authorize is None
@@ -161,30 +162,38 @@ class RedisRunBroker(BaseRunBroker):
         script = redis_manager.get_client().register_script(_APPEND)
         keys = [self._revision_key, self._cache_key, self._counter_key]
         messages = [_serialize_payload(payload) for payload in payloads]
+        remembered = attempt.stream_revision if attempt is not None else None
+        if attempt is not None:
+            attempt.stream_revision = None
         stage = "redis"
         try:
             async with asyncio.timeout(redis_manager.operation_timeout_seconds):
-                for _ in range(_PUT_MAX_ATTEMPTS):
-                    current = ""
+                for _ in range(2 if remembered else _PUT_MAX_ATTEMPTS):
+                    current = remembered or ""
                     if authorize is not None:
-                        current = await script(keys=keys, args=[_REPLAY_TTL_SECONDS, uuid4().hex])
+                        if not current:
+                            current = await script(keys=keys, args=[_REPLAY_TTL_SECONDS, uuid4().hex])
                         stage = "claim_check"
                         if current.startswith("!") or not await authorize():
                             return
                         stage = "redis"
+                    token = ("!" if terminal else "") + uuid4().hex
                     args: list[str | int] = [
                         _REPLAY_TTL_SECONDS,
-                        ("!" if terminal else "") + uuid4().hex,
+                        token,
                         current,
                         self._channel,
                         f"{self.run_id}_event_",
                         _REPLAY_MAX_EVENTS if resumable else 0,
                         *messages,
                     ]
-                    # A direct conflict requires reading the new revision and
-                    # checking the claim again. All other outcomes are final.
-                    if await _commit_events(script, keys, args) != 0:
-                        return
+                    result = await _commit_events(script, keys, args)
+                    if result == 0 or (remembered and result == -1):
+                        remembered = None
+                        continue
+                    if result == 1 and attempt is not None:
+                        attempt.stream_revision = f"{token}/{current.partition('/')[0]}"
+                    return
         except TimeoutError:
             logger.warning("Stream publication timed out", run_id=self.run_id, stage=stage)
         except RedisError:
@@ -374,7 +383,9 @@ class RedisBrokerManager(BaseBrokerManager):
                 return False
             return not attempt.lost and not attempt.draining
 
-        await self.get_or_create_broker(run_id)._append([payload], authorize=authorize, resumable=resumable)
+        await self.get_or_create_broker(run_id)._append(
+            [payload], authorize=authorize, attempt=attempt, resumable=resumable
+        )
 
     async def finish(self, run_id: str, status: str, *, error: dict[str, str] | None = None) -> None:
         broker = self.get_or_create_broker(run_id)
