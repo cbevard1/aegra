@@ -568,6 +568,26 @@ class TestStreamRun:
 
         assert resp.status_code == 404
 
+    @pytest.mark.parametrize("status", ["success", "error", "timeout", "interrupted"])
+    def test_rejoin_to_a_finished_run_without_stored_events_gets_one_end(self, status: str) -> None:
+        app = create_test_app(include_runs=True, include_threads=False)
+        run = _run_row(status=status)
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                return run
+
+        client = make_client(app)
+
+        with patch("aegra_api.api.runs._get_session_maker", return_value=_make_session_maker(Session())):
+            resp = client.get(
+                "/threads/test-thread-123/runs/test-run-123/stream",
+                headers={"Last-Event-ID": "-1"},
+            )
+
+        assert resp.status_code == 200
+        assert resp.text.replace("\r\n", "\n").strip() == f'event: end\ndata: {{"status":"{status}"}}'
+
 
 class TestRunWithInput:
     """Test creating runs with input vs command"""

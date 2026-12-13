@@ -1,6 +1,7 @@
 """End-to-end coverage for terminal run and thread reconciliation."""
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -19,7 +20,7 @@ from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.services.run_status import finalize_run
 from aegra_api.services.worker_executor import WorkerExecutor
 from aegra_api.settings import settings
-from tests.e2e._utils import elog
+from tests.e2e._utils import elog, get_e2e_client
 
 InterruptionEndpoint = Literal["cancel", "patch"]
 
@@ -398,6 +399,55 @@ async def test_stream_reconnect_to_a_timed_out_run_without_stored_events_closes(
 
         response.raise_for_status()
         elog("Reconnect to timed-out run", {"body": response.text})
+
+
+def _sse_event_names(body: str) -> list[str]:
+    return [line.removeprefix("event: ") for line in body.splitlines() if line.startswith("event: ")]
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("run_status", ["success", "error", "timeout", "interrupted"])
+async def test_stream_rejoin_to_a_finished_run_without_stored_events_gets_one_end(run_status: str) -> None:
+    async with _seed_run(run_status=run_status, thread_status="idle") as (thread_id, run_id):
+        async with httpx.AsyncClient(base_url=settings.app.SERVER_URL, timeout=10.0) as client:
+            # Well under the wait for a finished run's last events: nothing is stored, so nothing can follow.
+            async with asyncio.timeout(3):
+                response = await client.get(
+                    f"/threads/{thread_id}/runs/{run_id}/stream",
+                    headers={"Last-Event-ID": "-1"},
+                )
+
+        response.raise_for_status()
+        elog("Rejoin to finished run without stored events", {"status": run_status, "body": response.text})
+        assert _sse_event_names(response.text) == ["end"]
+        assert f'"status":"{run_status}"' in response.text
+
+
+@pytest.mark.e2e
+async def test_stream_rejoin_to_a_finished_run_replays_its_events_and_ends_once() -> None:
+    sdk = get_e2e_client()
+    assistant = await sdk.assistants.create(graph_id="stress_test", if_exists="do_nothing")
+    thread = await sdk.threads.create()
+    message = {"role": "user", "content": json.dumps({"delay": 0, "steps": 1})}
+    run = await sdk.runs.create(thread["thread_id"], assistant["assistant_id"], input={"messages": [message]})
+    await sdk.runs.join(thread["thread_id"], run["run_id"])
+
+    bodies: list[str] = []
+    async with httpx.AsyncClient(base_url=settings.app.SERVER_URL, timeout=15.0) as client:
+        for _ in range(2):
+            response = await client.get(
+                f"/threads/{thread['thread_id']}/runs/{run['run_id']}/stream",
+                headers={"Last-Event-ID": "-1"},
+            )
+            response.raise_for_status()
+            bodies.append(response.text)
+
+    names = _sse_event_names(bodies[0])
+    elog("Rejoin to finished run with stored events", {"events": names})
+    assert len(names) > 1
+    assert names[-1] == "end"
+    assert names.count("end") == 1
+    assert _sse_event_names(bodies[1]) == names
 
 
 @pytest.mark.e2e

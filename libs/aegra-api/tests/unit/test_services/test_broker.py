@@ -179,6 +179,20 @@ class TestBrokerManager:
         assert retrieved is created
 
     @pytest.mark.asyncio
+    async def test_replay_broker_is_the_existing_broker(self) -> None:
+        manager = BrokerManager()
+        created = manager.get_or_create_broker("run-123")
+
+        assert manager.get_replay_broker("run-123") is created
+
+    @pytest.mark.asyncio
+    async def test_replay_broker_is_not_created_for_a_swept_run(self) -> None:
+        manager = BrokerManager()
+
+        assert manager.get_replay_broker("run-123") is None
+        assert manager._brokers == {}
+
+    @pytest.mark.asyncio
     async def test_get_nonexistent_broker(self):
         """Test getting a nonexistent broker returns None"""
         manager = BrokerManager()

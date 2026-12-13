@@ -6,9 +6,10 @@ from typing import Any
 
 import structlog
 
-from aegra_api.core.sse import create_error_event
+from aegra_api.core.sse import create_end_event, create_error_event
 from aegra_api.models import Run
 from aegra_api.models.enums import TERMINAL_RUN_STATUSES
+from aegra_api.services.base_broker import BaseRunBroker
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.event_converter import EventConverter
 from aegra_api.utils import extract_event_sequence
@@ -16,6 +17,10 @@ from aegra_api.utils import extract_event_sequence
 logger = structlog.getLogger(__name__)
 
 _FINISHED_RUN_EVENT_GRACE_SECS = 5.0
+
+
+def _is_end(raw_event: Any) -> bool:
+    return isinstance(raw_event, tuple) and len(raw_event) >= 1 and raw_event[0] == "end"
 
 
 class StreamingService:
@@ -98,6 +103,11 @@ class StreamingService:
         """
         run_id = run.run_id
         try:
+            if run.status in TERMINAL_RUN_STATUSES:
+                async for sse_event in self._stream_finished_run(run, last_event_id):
+                    yield sse_event
+                return
+
             # Replay stored events first
             last_sent_sequence = 0
             if last_event_id:
@@ -141,35 +151,64 @@ class StreamingService:
             if sse_event:
                 yield event_id, sse_event
 
-    async def _stream_live_events(self, run: Run, last_sent_sequence: int) -> AsyncIterator[str]:
-        """Stream live events from broker."""
-        run_id = run.run_id
-        broker = broker_manager.get_broker(run_id)
-        terminal = run.status in TERMINAL_RUN_STATUSES
+    async def _stream_finished_run(self, run: Run, last_event_id: str | None) -> AsyncIterator[str]:
+        """Replay what is still stored for a finished run, then close with exactly one end event."""
+        ended = False
+        broker = broker_manager.get_replay_broker(run.run_id)
+        if broker is not None:
+            async for event_id, raw_event in self._finished_run_events(broker, last_event_id):
+                sse_event = await self._convert_raw_to_sse(event_id, raw_event)
+                if sse_event:
+                    yield sse_event
+                ended = _is_end(raw_event)
 
-        if terminal and (broker is None or broker.is_finished()):
+        if not ended:
+            yield create_end_event(status=run.status)
+
+    async def _finished_run_events(
+        self, broker: BaseRunBroker, last_event_id: str | None
+    ) -> AsyncIterator[tuple[str, Any]]:
+        """Stored events after the cursor, plus final events still being published."""
+        stored = await broker.replay(last_event_id)
+        for event in stored:
+            yield event
+
+        if stored:
+            newest_event_id, newest_event = stored[-1]
+        else:
+            # Nothing after the cursor: either the buffer is gone or the cursor is its newest event.
+            buffered = await broker.replay(None) if last_event_id else []
+            if not buffered:
+                return
+            newest_event_id, newest_event = buffered[-1]
+        if _is_end(newest_event):
             return
 
-        if broker is None:
-            broker = broker_manager.get_or_create_broker(run_id)
-
-        events = aiter(broker.aiter())
+        # The final status is committed before the last events are published, so wait briefly for them.
+        sent_sequence = extract_event_sequence(newest_event_id)
+        live = aiter(broker.aiter())
         while True:
             try:
-                # A finished run's last events can still be in flight right after its commit, but the
-                # broker replay created for it may never end, so only wait briefly between events.
-                if terminal:
-                    event_id, raw_event = await asyncio.wait_for(anext(events), _FINISHED_RUN_EVENT_GRACE_SECS)
-                else:
-                    event_id, raw_event = await anext(events)
-            except StopAsyncIteration:
-                return
-            except TimeoutError:
-                if not terminal:
-                    raise
-                logger.debug("No more events for finished run", run_id=run_id)
+                event_id, raw_event = await asyncio.wait_for(anext(live), _FINISHED_RUN_EVENT_GRACE_SECS)
+            except (StopAsyncIteration, TimeoutError):
+                break
+            if extract_event_sequence(event_id) <= sent_sequence:
+                continue
+            newest_event_id, sent_sequence = event_id, extract_event_sequence(event_id)
+            yield event_id, raw_event
+            if _is_end(raw_event):
                 return
 
+        # The Redis broker yields nothing live when end was stored before it subscribed.
+        for event_id, raw_event in await broker.replay(newest_event_id):
+            if extract_event_sequence(event_id) > sent_sequence:
+                yield event_id, raw_event
+
+    async def _stream_live_events(self, run: Run, last_sent_sequence: int) -> AsyncIterator[str]:
+        """Stream live events from broker."""
+        broker = broker_manager.get_or_create_broker(run.run_id)
+
+        async for event_id, raw_event in broker.aiter():
             # Skip duplicates that were already replayed
             current_sequence = extract_event_sequence(event_id)
             if current_sequence <= last_sent_sequence:

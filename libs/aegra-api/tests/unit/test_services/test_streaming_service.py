@@ -8,8 +8,31 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from aegra_api.core.sse import create_end_event
 from aegra_api.models import Run
+from aegra_api.services.broker import BrokerManager
 from aegra_api.services.streaming_service import StreamingService
+
+
+def _finished_run(status: str = "success") -> Run:
+    return Run(
+        run_id="run-123",
+        status=status,
+        user_id="user-1",
+        thread_id="thread-1",
+        assistant_id="agent",
+        input={},
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
+    )
+
+
+async def _rejoin(service: StreamingService, run: Run, last_event_id: str) -> list[str]:
+    return [event async for event in service.stream_run_execution(run, last_event_id=last_event_id)]
+
+
+def _event_name(sse_event: str) -> str:
+    return sse_event.split("\n", 1)[0].removeprefix("event: ")
 
 
 @pytest.mark.asyncio
@@ -247,100 +270,114 @@ class TestStreamingService:
             mock_broker.replay.assert_awaited_with(last_id)
 
     @pytest.mark.parametrize("status", ["success", "error", "timeout", "interrupted"])
-    async def test_reconnect_to_terminal_run_ends_after_replay(self, status: str) -> None:
-        """Replay can leave a blank, unfinished broker behind; a terminal run must not wait on it."""
+    async def test_rejoin_after_stored_events_are_gone_gets_one_end_at_once(self, status: str) -> None:
         service = StreamingService()
-        run = Run(
-            run_id="run-123",
-            status=status,
-            user_id="user-1",
-            thread_id="thread-1",
-            assistant_id="agent",
-            input={},
-            created_at=datetime.now(UTC),
-            updated_at=datetime.now(UTC),
-        )
-        never_set = asyncio.Event()
+        manager = BrokerManager()
 
-        async def blocking_aiter() -> AsyncGenerator[tuple[str, Any], None]:
-            await never_set.wait()
-            yield "run-123_event_9", ("end", {"status": status})
+        with patch("aegra_api.services.streaming_service.broker_manager", manager):
+            async with asyncio.timeout(1):
+                events = await _rejoin(service, _finished_run(status), "-1")
 
-        mock_broker = MagicMock()
-        mock_broker.is_finished.return_value = False
-        mock_broker.replay = AsyncMock(return_value=[("run-123_event_5", ("values", {"a": 5}))])
-        mock_broker.aiter = blocking_aiter
+        assert events == [create_end_event(status=status)]
+        assert manager.get_broker("run-123") is None
+
+    async def test_repeated_rejoins_leave_no_broker_behind(self) -> None:
+        service = StreamingService()
+        manager = BrokerManager()
+
+        with patch("aegra_api.services.streaming_service.broker_manager", manager):
+            for _ in range(3):
+                await _rejoin(service, _finished_run(), "-1")
+
+        assert manager._brokers == {}
+
+    async def test_rejoin_replays_stored_events_and_their_end(self) -> None:
+        service = StreamingService()
+        manager = BrokerManager()
+        broker = manager.get_or_create_broker("run-123")
+        await broker.put("run-123_event_1", ("values", {"a": 1}))
+        await broker.put("run-123_event_2", ("end", {"status": "success"}))
+
+        with patch("aegra_api.services.streaming_service.broker_manager", manager):
+            events = await _rejoin(service, _finished_run(), "-1")
+
+        assert [_event_name(event) for event in events] == ["values", "end"]
+        assert "id: run-123_event_2" in events[-1]
+
+    async def test_rejoin_from_the_end_event_gets_one_end(self) -> None:
+        service = StreamingService()
+        manager = BrokerManager()
+        broker = manager.get_or_create_broker("run-123")
+        await broker.put("run-123_event_1", ("values", {"a": 1}))
+        await broker.put("run-123_event_2", ("end", {"status": "success"}))
+
+        with patch("aegra_api.services.streaming_service.broker_manager", manager):
+            async with asyncio.timeout(1):
+                events = await _rejoin(service, _finished_run(), "run-123_event_2")
+
+        assert events == [create_end_event(status="success")]
+
+    @pytest.mark.parametrize("last_event_id", ["-1", "run-123_event_1"])
+    async def test_rejoin_right_after_a_failure_still_gets_the_final_events(self, last_event_id: str) -> None:
+        """The error status is committed before the error and end events are published."""
+        service = StreamingService()
+        manager = BrokerManager()
+        broker = manager.get_or_create_broker("run-123")
+        await broker.put("run-123_event_1", ("values", {"a": 1}))
+
+        async def publish_final_events() -> None:
+            await asyncio.sleep(0.01)
+            await broker.put("run-123_event_2", ("error", {"error": "ValueError", "message": "boom"}))
+            await broker.put("run-123_event_3", ("end", {"status": "error"}))
+
+        with patch("aegra_api.services.streaming_service.broker_manager", manager):
+            async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+                tasks.create_task(publish_final_events())
+                events = await _rejoin(service, _finished_run("error"), last_event_id)
+
+        assert [_event_name(event) for event in events][-2:] == ["error", "end"]
+        assert [_event_name(event) for event in events].count("end") == 1
+        assert '"message":"boom"' in events[-2]
+
+    async def test_rejoin_ends_when_the_end_event_never_arrives(self) -> None:
+        service = StreamingService()
+        manager = BrokerManager()
+        broker = manager.get_or_create_broker("run-123")
+        await broker.put("run-123_event_1", ("values", {"a": 1}))
 
         with (
-            patch("aegra_api.services.streaming_service.broker_manager") as mock_manager,
+            patch("aegra_api.services.streaming_service.broker_manager", manager),
             patch("aegra_api.services.streaming_service._FINISHED_RUN_EVENT_GRACE_SECS", 0.05),
         ):
-            mock_manager.get_or_create_broker.return_value = mock_broker
-            mock_manager.get_broker.return_value = mock_broker
-            service._convert_raw_to_sse = AsyncMock(return_value="sse5")  # type: ignore[assignment]
-
             async with asyncio.timeout(2):
-                events = [event async for event in service.stream_run_execution(run, last_event_id="run-123_event_4")]
+                events = await _rejoin(service, _finished_run("interrupted"), "-1")
 
-        assert events == ["sse5"]
+        assert [_event_name(event) for event in events] == ["values", "end"]
+        assert events[-1] == create_end_event(status="interrupted")
 
-    async def test_reconnect_right_after_a_failure_still_gets_the_final_events(self) -> None:
-        """The error status is committed before its error and end events are published; a reconnect in between gets them."""
+    async def test_rejoin_reads_events_stored_before_the_live_subscription(self) -> None:
+        """The Redis broker's aiter yields nothing when end was stored before it subscribed."""
         service = StreamingService()
-        run = Run(
-            run_id="run-123",
-            status="error",
-            user_id="user-1",
-            thread_id="thread-1",
-            assistant_id="agent",
-            input={},
-            created_at=datetime.now(UTC),
-            updated_at=datetime.now(UTC),
-        )
+        late_events = [
+            ("run-123_event_2", ("error", {"error": "ValueError", "message": "boom"})),
+            ("run-123_event_3", ("end", {"status": "error"})),
+        ]
 
-        async def late_final_events() -> AsyncGenerator[tuple[str, Any], None]:
-            await asyncio.sleep(0.01)
-            yield "run-123_event_6", ("error", {"error": "ValueError", "message": "boom"})
-            yield "run-123_event_7", ("end", {"status": "error"})
+        async def nothing_live() -> AsyncGenerator[tuple[str, Any], None]:
+            if False:
+                yield
 
-        mock_broker = MagicMock()
-        mock_broker.is_finished.return_value = False
-        mock_broker.replay = AsyncMock(return_value=[])
-        mock_broker.aiter = late_final_events
+        broker = MagicMock()
+        broker.replay = AsyncMock(side_effect=[[("run-123_event_1", ("values", {"a": 1}))], late_events])
+        broker.aiter = nothing_live
 
         with patch("aegra_api.services.streaming_service.broker_manager") as mock_manager:
-            mock_manager.get_or_create_broker.return_value = mock_broker
-            mock_manager.get_broker.return_value = mock_broker
-            service._convert_raw_to_sse = AsyncMock(side_effect=["sse-error", "sse-end"])  # type: ignore[assignment]
+            mock_manager.get_replay_broker.return_value = broker
+            events = await _rejoin(service, _finished_run("error"), "-1")
 
-            async with asyncio.timeout(2):
-                events = [event async for event in service.stream_run_execution(run, last_event_id="run-123_event_5")]
-
-        assert events == ["sse-error", "sse-end"]
-
-    async def test_reconnect_to_finished_run_without_a_live_broker_ends_at_once(self) -> None:
-        service = StreamingService()
-        run = Run(
-            run_id="run-123",
-            status="timeout",
-            user_id="user-1",
-            thread_id="thread-1",
-            assistant_id="agent",
-            input={},
-            created_at=datetime.now(UTC),
-            updated_at=datetime.now(UTC),
-        )
-        mock_broker = MagicMock()
-        mock_broker.replay = AsyncMock(return_value=[])
-
-        with patch("aegra_api.services.streaming_service.broker_manager") as mock_manager:
-            mock_manager.get_or_create_broker.return_value = mock_broker
-            mock_manager.get_broker.return_value = None
-
-            events = [event async for event in service.stream_run_execution(run, last_event_id="run-123_event_5")]
-
-        assert events == []
-        mock_broker.aiter.assert_not_called()
+        assert [_event_name(event) for event in events] == ["values", "error", "end"]
+        assert broker.replay.await_args_list[-1].args == ("run-123_event_1",)
+        mock_manager.get_or_create_broker.assert_not_called()
 
     async def test_stream_skips_already_replayed_events(self) -> None:
         """Test that live events with sequence <= last replayed are skipped"""

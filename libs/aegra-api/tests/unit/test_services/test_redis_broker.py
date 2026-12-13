@@ -603,6 +603,27 @@ class TestRedisBrokerManager:
 
         assert broker is None
 
+    def test_replay_broker_is_the_registered_one_while_it_exists(self) -> None:
+        manager = self._make_manager()
+        created = manager.get_or_create_broker("run-123")
+
+        assert manager.get_replay_broker("run-123") is created
+
+    @pytest.mark.asyncio
+    async def test_replay_broker_reads_another_instances_events_without_registering(self) -> None:
+        manager = self._make_manager()
+        stored = json.dumps({"event_id": "run-123_event_1", "payload": ["end", {"status": "success"}]})
+        mock_client = AsyncMock()
+        mock_client.lrange.return_value = [stored]
+
+        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
+            mock_rm.get_client.return_value = mock_client
+            events = await manager.get_replay_broker("run-123").replay(None)
+
+        assert events == [("run-123_event_1", ("end", {"status": "success"}))]
+        assert mock_client.lrange.await_args.args[0] == f"{manager._cache_prefix}run-123"
+        assert manager._brokers == {}
+
     def test_cleanup_broker(self) -> None:
         manager = self._make_manager()
         broker = manager.get_or_create_broker("run-123")
