@@ -413,7 +413,7 @@ class CronSettings(EnvBase):
     Controls the background scheduler that fires cron jobs.
     """
 
-    CRON_ENABLED: bool = True
+    CRON_ENABLED: bool | None = None
     CRON_POLL_INTERVAL_SECONDS: int = 60
     # Maximum lease duration for an in-flight cron firing. Once a cron is
     # claimed by ``get_due_crons`` its ``claimed_until`` is set to
@@ -512,6 +512,13 @@ class Settings:
         self.thread_ttl = ThreadTTLSettings()
         self.checkpointer = CheckpointerSettings()
         self.event_streaming = EventStreamingSettings()
+
+    @property
+    def cron_enabled(self) -> bool:
+        if self.cron.CRON_ENABLED is not None:
+            return self.cron.CRON_ENABLED
+        # Workers with partial graph registries could claim schedules they cannot fire.
+        return not (self.worker.WORKER_QUEUE_BY_GRAPH and self.worker.WORKER_COUNT > 0)
 
 
 settings = Settings()

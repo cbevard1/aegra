@@ -84,7 +84,7 @@ See [dependencies guide](/guides/dependencies) for details.
 
 ## `graphs`
 
-Define your LangGraph agents.
+Define your LangGraph agents. With `WORKER_QUEUE_BY_GRAPH=true`, this mapping also determines which runs the local workers may claim. For example, register `chat`, `summary` and `analysis` on the API, only `chat` and `summary` on interactive workers, and only `analysis` on specialist workers. The API must be able to import all three even with `WORKER_COUNT=0`. See [worker pools](/guides/worker-architecture#route-runs-by-graph).
 
 ```json
 {

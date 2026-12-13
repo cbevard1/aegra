@@ -154,6 +154,16 @@ uv run --package aegra-api pytest libs/aegra-api/tests/e2e/test_assistants/test_
 uv run --package aegra-api pytest libs/aegra-api/tests/e2e/test_assistants/test_assistant_graph.py::test_create_assistant
 ```
 
+To run the graph routing tests, set `AEGRA_TEST_DATABASE_URL` to a disposable PostgreSQL database
+(`postgresql://...`) and `AEGRA_TEST_REDIS_URL` to a dedicated Redis database (`redis://...`).
+Run them serially from the repository root. They migrate the database, start local API and worker
+processes, and exercise recovery by manipulating test rows and queues. No model keys are needed.
+The tests skip if either URL is missing.
+
+```bash
+uv run --package aegra-api pytest libs/aegra-api/tests/e2e/multi_instance/test_graph_*.py
+```
+
 ### Writing Tests
 
 - Place unit tests in `tests/unit/`

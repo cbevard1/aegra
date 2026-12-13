@@ -1,5 +1,6 @@
 """Tests for environment-backed settings models."""
 
+from pathlib import Path
 from urllib.parse import quote_plus
 
 import pytest
@@ -726,3 +727,28 @@ def test_graph_routing_requires_redis_even_without_workers(monkeypatch: pytest.M
 
     with pytest.raises(ValueError, match="WORKER_QUEUE_BY_GRAPH=true requires REDIS_BROKER_ENABLED=true"):
         Settings()
+
+
+def test_local_execution_polls_crons_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REDIS_BROKER_ENABLED", "false")
+    monkeypatch.setenv("WORKER_QUEUE_BY_GRAPH", "false")
+    monkeypatch.delenv("CRON_ENABLED", raising=False)
+
+    assert Settings().cron_enabled is True
+
+
+@pytest.mark.parametrize("template", [".env.example", "libs/aegra-cli/src/aegra_cli/templates/env.example.template"])
+def test_copied_template_explicitly_enables_polling_even_on_routed_workers(
+    monkeypatch: pytest.MonkeyPatch, template: str
+) -> None:
+    env = Path(__file__).resolve().parents[4] / template
+    monkeypatch.delenv("CRON_ENABLED", raising=False)
+    monkeypatch.setenv("REDIS_BROKER_ENABLED", "true")
+    monkeypatch.setenv("WORKER_QUEUE_BY_GRAPH", "true")
+    monkeypatch.setenv("WORKER_COUNT", "1")
+
+    settings = Settings()
+    settings.cron = CronSettings(_env_file=env)
+
+    assert settings.cron_enabled is True
+    assert "WORKER_QUEUE_BY_GRAPH=false" in env.read_text().splitlines()

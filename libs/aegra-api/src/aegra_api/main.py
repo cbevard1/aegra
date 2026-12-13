@@ -164,9 +164,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             stack.push_async_callback(lease_reaper.stop)
 
         # Start cron scheduler (fires due cron jobs)
-        if settings.cron.CRON_ENABLED:
+        if settings.cron_enabled:
             await cron_scheduler.start()
             stack.push_async_callback(cron_scheduler.stop)
+        elif settings.cron.CRON_ENABLED is None:
+            logger.info(
+                "Cron polling disabled because WORKER_QUEUE_BY_GRAPH=true and WORKER_COUNT > 0. "
+                "Set CRON_ENABLED=true on an instance that loads all graphs to poll schedules."
+            )
 
         # Start thread TTL sweeper (deletes/compacts expired threads); resolving
         # the config here also fails fast on an invalid retention policy.
