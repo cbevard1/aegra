@@ -31,6 +31,14 @@ See the [environment variables reference](/reference/environment-variables#cron-
 **Sub-minute schedules.** 6-field (seconds-first) schedules like `*/30 * * * * *` are rejected unless `CRON_ALLOW_SECONDS_SCHEDULE=true`. They multiply scheduler load and DB writes per minute.
 </Note>
 
+## Sharing schedules across deployments
+
+Each scheduler claims only crons whose assistant currently uses a graph registered on that instance. When deployments share PostgreSQL tables, assign each graph ID to one deployment. Replicas of that deployment can share the same IDs. Upgrade every instance before relying on this behavior.
+
+To move a schedule, stop serving the graph on the original deployment before registering the same graph ID on the destination. Keep the existing assistant and cron. A cron can remain due indefinitely while no instance serves its graph. When the graph returns, the scheduler fires the overdue cron once and computes the next occurrence from the current time. It skips missed intervals.
+
+Disable the graph's crons before permanently removing it. Reusing its ID for unrelated code would give that code the existing schedules.
+
 ## Creating a stateless cron
 
 A stateless cron fires against a new thread on every occurrence:
@@ -232,4 +240,4 @@ Deletion is permanent. When a cron is bound to a thread and that thread is delet
 - **Scheduled runs skip per-request auth handlers.** Creating a cron runs the full auth chain (`crons.create` → `assistants.read` → `threads.read`/`search` → `threads.create_run`), and an update runs `assistants.read`, the thread check and `threads.create_run` again when the cron is enabled afterwards or the update changes the run, but each *scheduled firing* executes as a background daemon under the cron owner's identity and does not re-dispatch `@auth.on(...)` handlers. Put per-run authorization logic in the graph itself if it must apply to scheduled runs.
 - **Cron metadata is not copied onto fired runs.** `metadata` set on a cron is stored on the cron record for search and filtering, but is not propagated to the runs the cron creates.
 - **Delivery is at-least-once.** Under a crash between firing and advancing the schedule, a run can fire more than once for a single occurrence. Make scheduled work idempotent.
-- **A firing that cannot start a run is skipped, not retried.** If the run cannot be created (for example, the assistant was deleted or the stored config is invalid), the scheduler logs the error and moves the cron to its next occurrence. The cron stays enabled, so fix or delete it. If the database is unreachable, the occurrence is retried once the claim expires (`CRON_CLAIM_DURATION_SECONDS`).
+- **Run creation failures can cost an occurrence.** If run creation fails after a claim, the scheduler logs the error and advances the schedule. This can happen when the stored config is invalid or someone changes the assistant to an unavailable graph between claim and firing. The cron stays enabled, so fix or delete it. If the database is unreachable, the occurrence is retried once the claim expires (`CRON_CLAIM_DURATION_SECONDS`).
