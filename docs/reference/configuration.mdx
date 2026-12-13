@@ -84,7 +84,7 @@ See [dependencies guide](/guides/dependencies) for details.
 
 ## `graphs`
 
-Define your LangGraph agents.
+Define your LangGraph agents. With [graph routing](/guides/worker-architecture#route-runs-by-graph) enabled, workers can only claim runs for graphs listed here. The API must load every graph it serves, even with `WORKER_COUNT=0`.
 
 ```json
 {

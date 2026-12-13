@@ -53,6 +53,8 @@ What it does:
 5. Migrations apply automatically on startup
 6. Workers start automatically and begin processing runs from the Redis job queue — see the [worker architecture guide](/guides/worker-architecture) for details on job dispatch, concurrency, and crash recovery
 
+To scale [worker pools by graph](/guides/worker-architecture#route-runs-by-graph), enable Redis and `WORKER_QUEUE_BY_GRAPH=true` across the deployment. Set `WORKER_COUNT=0` on the API. With `CRON_ENABLED` unset, the API polls schedules and the workers skip polling.
+
 The generated `docker-compose.yml` includes:
 - PostgreSQL with pgvector
 - Redis for job dispatch, SSE pub/sub, and crash recovery

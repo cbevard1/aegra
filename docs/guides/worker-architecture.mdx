@@ -42,7 +42,7 @@ flowchart TD
 
 The happy path of a single run, step by step:
 
-1. **Client** sends a run request to any instance via the load balancer.
+1. **Client** sends a run request to an API instance that loads the requested graph.
 2. **FastAPI** validates, persists the run to PostgreSQL (with serialized execution params), and pushes the run ID onto the Redis job queue.
 3. **Worker** picks up the job via `BLPOP` (blocking pop — instant delivery, no polling).
 4. **Worker** acquires an exclusive lease in PostgreSQL, executes the graph, heartbeats every 10s, and finalizes the run (status, output, release lease).
@@ -88,7 +88,54 @@ flowchart TD
     style Backends fill:#1b2d1e,stroke:#27ae60,stroke-dasharray:5 5,color:#e0e0e0
 ```
 
-Each instance runs multiple worker loops (default 3), and each worker loop handles up to `N_JOBS_PER_WORKER` concurrent runs (default 10) via an asyncio semaphore. Total capacity per instance is `WORKER_COUNT` x `N_JOBS_PER_WORKER` — 30 concurrent runs by default. A job enqueued by Instance A can be picked up by Instance B — any worker can execute any run.
+Each instance runs multiple worker loops (default 3), and each worker loop handles up to `N_JOBS_PER_WORKER` concurrent runs (default 10) via an asyncio semaphore. Total capacity per instance is `WORKER_COUNT` x `N_JOBS_PER_WORKER` — 30 concurrent runs by default. An eligible worker on another instance can pick up the job.
+
+## Route runs by graph
+
+By default, Redis workers share one queue and must support all graphs. To scale pools independently, point every instance at the same PostgreSQL and Redis databases. Apply these three settings everywhere, including on the API.
+
+```bash
+REDIS_BROKER_ENABLED=true
+WORKER_QUEUE_BY_GRAPH=true
+WORKER_QUEUE_KEY=aegra:jobs
+```
+
+Instances with the same graphs in their local `aegra.json` form a worker pool. This example uses two pools with `CRON_ENABLED` **unset**.
+
+| Instance | Keys in `graphs` | `WORKER_COUNT` | `N_JOBS_PER_WORKER` | Polls schedules |
+|:--|:--|:--|:--|:--|
+| API | `chat`, `summary`, `analysis` | 0 | — | Yes |
+| Interactive | `chat`, `summary` | 1 | 1 | No |
+| Specialist | `analysis` | 1 | 1 | No |
+
+Send client requests to the API. It imports every graph for validation and schema discovery, so defer worker-only imports until execution. Check [cron overrides in copied environment templates](/guides/cron#prerequisites) before starting partial workers.
+
+Chat and summary share one slot on each interactive replica. Each worker loop checks graphs in registration order, skipping empty queues. After a pop, even a stale one, it starts at the next graph. Empty polls leave the order unchanged. Redis serves each queue FIFO. PostgreSQL fallback keeps the same rotation and takes the oldest eligible run in the selected graph (ties by run ID). Completion order can vary.
+
+### Claims and recovery
+
+Graph and assistant IDs resolve to the same queue, `{WORKER_QUEUE_KEY}:{graph_id}`. Aegra preserves case and punctuation. For example, analysis run IDs go on `aegra:jobs:analysis`. Handoff and recovery use the stored `execution_params.graph_id`, even on a reaper that lacks that graph.
+
+Workers recheck the stored graph at claim time and discard misplaced entries without claiming, retrying or forwarding the run. The reaper restores missing entries after `STUCK_PENDING_THRESHOLD_SECONDS` (120 seconds from creation). It sweeps every 15 seconds by default, with no guaranteed repair deadline. A missing, non-string or blank stored graph ID causes an error on dequeue or recovery.
+
+### When a pool is offline
+
+While the specialist pool is offline, threaded analysis runs stay `pending` with their original IDs and no retry charge. Their threads remain busy. Chat and summary continue normally.
+
+- **Wait and join** return HTTP 200 with newline heartbeats. After `BG_JOB_TIMEOUT_SECS` (default 3,600), a JSON `__error__` reports `TimeoutError`. The run remains pending. Use `Location` to rejoin or `Content-Location` for status. Repeating POST wait creates another run.
+- **Streams** replay available events and send SSE keepalives past the wait deadline. Disconnecting a GET leaves the run alone. POST requests cancellation by default unless you set `on_disconnect="continue"`.
+- **Stateless wait** deletes the ephemeral thread after the response unless you set `on_completion="keep"`.
+
+Threaded pending runs have no backlog cap or expiry. Each instance scans PostgreSQL and reads each affected Redis queue once per sweep. Atomic repair requires `EVAL`, `LRANGE` and `RPUSH`. The script blocks Redis while it scans the list. Cost grows with queue lengths and instance count. Monitor backlog, oldest pending age and storage. Limit submissions externally during outages.
+
+### Switch modes or roll back
+
+A legacy worker can claim any graph through PostgreSQL fallback even with separate Redis queues. In either direction, coordinate the change across the deployment.
+
+1. Pause submissions and scheduling.
+2. Drain pending and running work, then stop the old workers.
+3. Set the same routing mode and queue key on every instance.
+4. Restart and resume traffic and schedules.
 
 ## Job lifecycle
 
@@ -295,7 +342,7 @@ sequenceDiagram
 
 | Key | Purpose | Written by | Read by |
 |:----|:--------|:-----------|:--------|
-| `aegra:jobs` | Job queue (BLPOP) | API (RPUSH) | Worker (BLPOP) |
+| `aegra:jobs` or `aegra:jobs:{graph_id}` | Job queue (BLPOP) | API (RPUSH) | Worker (BLPOP) |
 | `aegra:run:{run_id}` | SSE live events | Worker (PUBLISH) | API (SUBSCRIBE) |
 | `aegra:run:cache:{run_id}` | SSE replay buffer | Worker (RPUSH) | API (LRANGE) |
 | `aegra:run:counter:{run_id}` | Event sequence counter | Worker (INCR) | API (GET) |
@@ -310,7 +357,9 @@ All worker settings are configured via environment variables. See the [environme
 |:---------|:--------|:------------|
 | `REDIS_BROKER_ENABLED` | `false` | Enable Redis workers and broker |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URL |
-| `WORKER_COUNT` | `3` | Worker loops per instance |
+| `WORKER_QUEUE_BY_GRAPH` | `false` | Route by resolved graph ID. Requires Redis on every instance |
+| `WORKER_QUEUE_KEY` | `aegra:jobs` | Shared queue key or prefix for graph queues |
+| `WORKER_COUNT` | `3` | Worker loops per instance. Set to 0 for an API that delegates all execution |
 | `N_JOBS_PER_WORKER` | `10` | Concurrent runs per worker loop |
 | `BG_JOB_TIMEOUT_SECS` | `3600` | Max execution time per run (1 hour) |
 | `BG_JOB_MAX_RETRIES` | `3` | Max retry attempts before a crashed run is permanently failed |

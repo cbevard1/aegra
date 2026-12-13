@@ -138,7 +138,9 @@ In dev mode (`REDIS_BROKER_ENABLED=false`), runs execute as in-process asyncio t
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `WORKER_COUNT` | `3` | Number of worker loops per instance |
+| `WORKER_QUEUE_BY_GRAPH` | `false` | Route by resolved graph ID to locally registered workers. Startup fails without Redis, even on API-only instances |
+| `WORKER_QUEUE_KEY` | `aegra:jobs` | Exact queue key when routing is off. With routing on, all instances use this prefix followed by `:{graph_id}` |
+| `WORKER_COUNT` | `3` | Number of worker loops per instance. Set to 0 to delegate all execution |
 | `N_JOBS_PER_WORKER` | `10` | Maximum concurrent runs per worker loop |
 | `BG_JOB_TIMEOUT_SECS` | `3600` | Maximum execution time per run (seconds) |
 | `BG_JOB_MAX_RETRIES` | `3` | Maximum retry attempts before a crashed run is permanently failed |
@@ -151,7 +153,7 @@ In dev mode (`REDIS_BROKER_ENABLED=false`), runs execute as in-process asyncio t
 | `BLOCKING_SOCKET_TIMEOUT_SECONDS` | `15.0` | Read timeout of the dedicated Redis connections that issue `BLPOP`. Must exceed `BLPOP_TIMEOUT_SECONDS` by at least 5s, or a job popped at the end of the block can be lost. Takes precedence over a `socket_timeout` in `REDIS_URL` |
 | `WORKER_DRAIN_TIMEOUT` | `30.0` | Graceful shutdown wait time (seconds) |
 
-Total capacity per instance = `WORKER_COUNT` x `N_JOBS_PER_WORKER` (default: 30 concurrent runs).
+All local graphs share `WORKER_COUNT` × `N_JOBS_PER_WORKER` slots per instance (default 30). See [one API and two pools](/guides/worker-architecture#route-runs-by-graph) for the required shared settings and how to switch modes safely.
 
 ## Cron scheduler
 
@@ -159,7 +161,7 @@ The background scheduler polls the database for due cron jobs and fires them as 
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `CRON_ENABLED` | `true` | Enable the background cron scheduler |
+| `CRON_ENABLED` | Unset | Poll schedules by default except when `WORKER_QUEUE_BY_GRAPH=true` and `WORKER_COUNT > 0`. Explicit `true` or `false` overrides this |
 | `CRON_POLL_INTERVAL_SECONDS` | `60` | How often (in seconds) the scheduler checks for due jobs |
 | `CRON_CLAIM_DURATION_SECONDS` | `300` | Lease duration applied when claiming a cron for firing. Must comfortably exceed worst-case run preparation time so a slow firing cannot be re-claimed by the next tick |
 | `CRON_MAX_PER_USER` | `100` | Maximum number of crons a single user may own. `0` disables the cap |
@@ -167,7 +169,7 @@ The background scheduler polls the database for due cron jobs and fires them as 
 | `CRON_TICK_BATCH_SIZE` | `100` | Cap on how many crons a single tick fires per instance |
 | `CRON_MAX_PAYLOAD_BYTES` | `65536` | Soft cap on the JSONB payload size accepted on create/update |
 
-Set `CRON_ENABLED=false` to disable scheduling without removing cron records. Jobs will not fire but can still be created, updated, and queried.
+Both environment templates set `CRON_ENABLED=true`. Remove it or set it to `false` on workers that load only some graphs. Disabling polling leaves the cron API available and creating an enabled schedule still triggers its first run. See [cron scheduling](/guides/cron).
 
 <Note>
 Cron firing is **at-least-once**: if a worker crashes after claiming a cron but before the run setup commits, the claim eventually expires (after `CRON_CLAIM_DURATION_SECONDS`) and another tick re-fires the cron. Make agent runs idempotent if duplicate firings are unacceptable.
