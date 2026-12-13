@@ -6,7 +6,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -15,7 +15,14 @@ import pytest
 
 
 @contextmanager
-def instance(tmp_path: Path, name: str, graphs: list[str], **settings: str) -> Iterator[httpx.Client]:
+def instance(
+    tmp_path: Path,
+    name: str,
+    graphs: list[str],
+    *,
+    on_start: Callable[[subprocess.Popen[bytes]], None] | None = None,
+    **settings: str,
+) -> Iterator[httpx.Client]:
     if not os.getenv("AEGRA_TEST_DATABASE_URL") or not os.getenv("AEGRA_TEST_REDIS_URL"):
         pytest.skip("Set AEGRA_TEST_DATABASE_URL and AEGRA_TEST_REDIS_URL to dedicated test databases")
 
@@ -56,6 +63,8 @@ def instance(tmp_path: Path, name: str, graphs: list[str], **settings: str) -> I
                     except httpx.ConnectError:
                         ready = False
                     if ready:
+                        if on_start:
+                            on_start(process)
                         yield client
                         return
                     time.sleep(0.1)

@@ -1014,6 +1014,7 @@ class TestRequeueDrainedRuns:
         ):
             mock_redis.get_client.return_value = mock_client
             mock_settings.worker.WORKER_QUEUE_KEY = "aegra:jobs"
+            mock_settings.worker.WORKER_QUEUE_BY_GRAPH = False
 
             await _requeue_drained_runs(["run-1", "run-2"])
 
@@ -1046,6 +1047,7 @@ class TestRequeueDrainedRuns:
         ):
             mock_redis.get_client.return_value = mock_client
             mock_settings.worker.WORKER_QUEUE_KEY = "aegra:jobs"
+            mock_settings.worker.WORKER_QUEUE_BY_GRAPH = False
 
             await _requeue_drained_runs(["run-1"])
 
@@ -1214,7 +1216,7 @@ class TestStopRequeuesDrainedRuns:
             mock_settings.worker.WORKER_QUEUE_BY_GRAPH = False
             await executor._worker_loop("test-worker")
 
-        mock_push_back.assert_awaited_once_with(run_id)
+        mock_push_back.assert_awaited_once_with(run_id, None)
         assert not executor._job_tasks
 
 

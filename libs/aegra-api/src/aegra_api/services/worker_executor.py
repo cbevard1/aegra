@@ -38,6 +38,7 @@ from aegra_api.services.run_executor import (
 )
 from aegra_api.services.run_status import finalize_run
 from aegra_api.services.webhook_delivery import job_for_run
+from aegra_api.services.worker_routing import fail_invalid_pending, pending_queues, valid_graph_id
 from aegra_api.settings import settings
 
 logger = structlog.getLogger(__name__)
@@ -252,7 +253,7 @@ class WorkerExecutor(BaseExecutor):
                 if not self._running:
                     # Dequeued while shutdown was already underway: hand it back
                     # rather than start untracked work on a terminating instance.
-                    await _push_back(run_id)
+                    await _push_back(run_id, graph_id)
                     semaphore.release()
                     break
 
@@ -483,7 +484,7 @@ async def _acquire_and_load(run_id: str, worker_name: str, graph_id: str | None 
         RunORM.claimed_by.is_(None),
     )
     if settings.worker.WORKER_QUEUE_BY_GRAPH:
-        if graph_id is None or graph_id not in get_langgraph_service().list_graphs():
+        if not valid_graph_id(graph_id) or graph_id not in get_langgraph_service().list_graphs():
             return None
         stored_graph = RunORM.execution_params["graph_id"]
         claim = claim.where(func.jsonb_typeof(stored_graph) == "string", stored_graph.astext == graph_id)
@@ -495,6 +496,8 @@ async def _acquire_and_load(run_id: str, worker_name: str, graph_id: str | None 
         )
         if result.rowcount == 0:  # type: ignore[union-attr]
             await session.rollback()
+            if settings.worker.WORKER_QUEUE_BY_GRAPH:
+                await fail_invalid_pending(run_id)
             return None
 
         run_orm = await session.scalar(select(RunORM).where(RunORM.run_id == run_id))
@@ -524,11 +527,17 @@ async def _acquire_and_load(run_id: str, worker_name: str, graph_id: str | None 
         return _LoadedRun(job=job, trace=trace)
 
 
-async def _push_back(run_id: str) -> None:
+async def _push_back(run_id: str, graph_id: str | None) -> None:
     """Best-effort return of a dequeued-but-unstarted run to the queue."""
+    queue = settings.worker.WORKER_QUEUE_KEY
+    if settings.worker.WORKER_QUEUE_BY_GRAPH:
+        groups = await pending_queues([run_id])
+        if graph_id is None or settings.worker.queue_key(graph_id) not in groups:
+            return
+        queue = settings.worker.queue_key(graph_id)
     try:
         client = redis_manager.get_client()
-        await client.rpush(settings.worker.WORKER_QUEUE_KEY, run_id)  # type: ignore[arg-type]
+        await client.rpush(queue, run_id)  # type: ignore[arg-type]
     except RedisError:
         # Row is still pending/unclaimed; the stuck-pending reaper recovers it.
         logger.warning("Could not push back dequeued run at shutdown", run_id=run_id)
@@ -544,7 +553,8 @@ async def _requeue_drained_runs(run_ids: list[str]) -> None:
     async with maker() as session:
         result = await session.execute(
             update(RunORM)
-            .where(RunORM.run_id.in_(run_ids), RunORM.status.in_(["running", "pending"]))
+            # Our jobs have released their leases. A new owner must keep its claim.
+            .where(RunORM.run_id.in_(run_ids), RunORM.status.in_(["running", "pending"]), RunORM.claimed_by.is_(None))
             .values(status="pending", claimed_by=None, lease_expires_at=None)
             .returning(RunORM.run_id)
         )
@@ -555,19 +565,18 @@ async def _requeue_drained_runs(run_ids: list[str]) -> None:
         return
 
     logger.info("Requeueing drained runs for another instance", count=len(reset_ids), run_ids=reset_ids)
-    pushed = 0
-    try:
-        client = redis_manager.get_client()
-        for run_id in reset_ids:
-            await client.rpush(settings.worker.WORKER_QUEUE_KEY, run_id)  # type: ignore[arg-type]
-            pushed += 1
-    except RedisError:
-        # Rows are already pending + unclaimed: the stuck-pending reaper or the
-        # Postgres poll fallback on a surviving instance picks them up.
-        logger.warning(
-            "Redis unavailable during drain requeue, reaper will recover",
-            run_ids=reset_ids[pushed:],
-        )
+    groups = (
+        await pending_queues(reset_ids)
+        if settings.worker.WORKER_QUEUE_BY_GRAPH
+        else {settings.worker.WORKER_QUEUE_KEY: reset_ids}
+    )
+    for key, ids in groups.items():
+        try:
+            client = redis_manager.get_client()
+            for run_id in ids:
+                await client.rpush(key, run_id)  # type: ignore[arg-type]
+        except RedisError:
+            logger.warning("Redis unavailable during drain requeue, reaper will recover", queue=key)
 
 
 async def _release_lease(run_id: str, worker_name: str) -> None:
