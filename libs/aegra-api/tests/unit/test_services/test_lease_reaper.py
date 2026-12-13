@@ -571,6 +571,7 @@ class TestRecoverCrashedRunsWebhook:
 
 
 async def test_sweep_does_not_revoke_a_different_expired_claim(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("aegra_api.services.lease_reaper.settings.worker.WORKER_QUEUE_BY_GRAPH", True)
     # The replacement can itself expire while a slow sweep is between the scan and row lock.
     expired = datetime(2025, 1, 1, tzinfo=UTC)
     session = AsyncMock()
@@ -609,3 +610,15 @@ async def test_graph_sweep_repairs_each_affected_queue_in_one_batch(monkeypatch:
         ("jobs:analysis", *backlog),
         ("jobs:chat", "c", "d"),
     ]
+
+
+async def test_single_queue_still_retries_a_row_that_is_expired_at_lock_time() -> None:
+    session = AsyncMock()
+    locked, updated = MagicMock(), MagicMock()
+    locked.fetchall.return_value = [("run", "thread", "user", {}, "assistant", None, *_LEASE)]
+    updated.scalar_one_or_none.return_value = "run"
+    session.execute.side_effect = [locked, updated]
+    with patch("aegra_api.services.lease_reaper._get_session_maker", return_value=_make_session_maker(session)):
+        retryable, exhausted = await LeaseReaper._recover_crashed_runs({"run": ("old", _LEASE[1])})
+    assert retryable == ["run"]
+    assert exhausted == []

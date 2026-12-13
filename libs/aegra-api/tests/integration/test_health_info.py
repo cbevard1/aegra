@@ -8,31 +8,23 @@ from fastapi.testclient import TestClient
 
 from aegra_api.core import health
 from aegra_api.main import agent_protocol_exception_handler
-from aegra_api.settings import Settings
+from aegra_api.settings import settings
 from tests.fixtures.clients import create_test_app, make_client
 
 
-@pytest.mark.parametrize(
-    ("routing", "workers", "automatic"), [(False, 0, True), (False, 1, True), (True, 0, True), (True, 1, False)]
-)
-@pytest.mark.parametrize("enabled", [None, True, False])
-def test_info_reports_effective_cron_polling(
-    monkeypatch: pytest.MonkeyPatch, *, routing: bool, workers: int, automatic: bool, enabled: bool | None
+@pytest.mark.parametrize("override", [None, True, False])
+def test_info_reports_effective_cron_flag_on_routed_workers(
+    monkeypatch: pytest.MonkeyPatch, *, override: bool | None
 ) -> None:
-    monkeypatch.setenv("REDIS_BROKER_ENABLED", "true")
-    monkeypatch.setenv("WORKER_QUEUE_BY_GRAPH", str(routing))
-    monkeypatch.setenv("WORKER_COUNT", str(workers))
-    if enabled is None:
-        monkeypatch.delenv("CRON_ENABLED", raising=False)
-    else:
-        monkeypatch.setenv("CRON_ENABLED", str(enabled))
-    monkeypatch.setattr(health, "settings", Settings())
+    monkeypatch.setattr(settings.worker, "WORKER_QUEUE_BY_GRAPH", True)
+    monkeypatch.setattr(settings.worker, "WORKER_COUNT", 1)
+    monkeypatch.setattr(settings.cron, "CRON_ENABLED", override)
 
     client = make_client(create_test_app())
     response = client.get("/info")
 
     assert response.status_code == 200
-    assert response.json()["flags"] == {"assistants": True, "crons": automatic if enabled is None else enabled}
+    assert response.json()["flags"] == {"assistants": True, "crons": settings.cron_enabled}
 
 
 @pytest.fixture

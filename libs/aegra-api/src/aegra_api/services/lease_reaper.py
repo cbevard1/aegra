@@ -24,9 +24,9 @@ from aegra_api.services.webhook_delivery import RunOutcome, job_for_webhook, rep
 from aegra_api.services.worker_routing import (
     lock_failed_threads,
     mark_invalid_route,
-    pending_queues,
+    route_error,
+    route_pending_or_fail_invalid,
     signal_invalid_route,
-    valid_graph_id,
 )
 from aegra_api.settings import settings
 
@@ -106,23 +106,23 @@ class LeaseReaper:
         if settings.worker.WORKER_QUEUE_BY_GRAPH:
             restored = await self._repair_queues([*retryable, *stuck_pending])
             retried = len(restored.intersection(retryable))
-            lost = len(restored) - retried
+            stuck_restored = len(restored) - retried
         else:
             retried = len(await self._reenqueue(retryable)) if retryable else 0
             missing = await self._missing_from_queue(stuck_pending) if stuck_pending else []
             if missing:
                 logger.warning("Re-enqueueing stuck pending runs", count=len(missing), run_ids=missing)
-            lost = len(await self._reenqueue(missing)) if missing else 0
+            stuck_restored = len(await self._reenqueue(missing)) if missing else 0
 
         if retried:
             REAPER_RECOVERED_RUNS.labels(outcome="crashed_retried").inc(retried)
-        if lost:
-            REAPER_RECOVERED_RUNS.labels(outcome="stuck_pending").inc(lost)
+        if stuck_restored:
+            REAPER_RECOVERED_RUNS.labels(outcome="stuck_pending").inc(stuck_restored)
 
         logger.info(
             "Lease recovery complete",
             crashed_recovered=len(crashed),
-            stuck_reenqueued=lost,
+            stuck_reenqueued=stuck_restored,
         )
 
     @staticmethod
@@ -164,7 +164,8 @@ class LeaseReaper:
         exhausted: list[str] = []
         failed_threads_by_user: dict[str, set[str]] = {}
         failed_jobs: list[RunJob] = []
-        invalid: list[str] = []
+        invalid: dict[str, str] = {}
+        routed = settings.worker.WORKER_QUEUE_BY_GRAPH
 
         maker = _get_session_maker()
         async with maker() as session:
@@ -189,14 +190,12 @@ class LeaseReaper:
 
             for row in locked_result.fetchall():
                 run_id, thread_id, user_id, execution_params, assistant_id, created_at, owner, expiry = row
-                if expired[run_id] != (owner, expiry):
+                if routed and expired[run_id] != (owner, expiry):
                     continue
-                if settings.worker.WORKER_QUEUE_BY_GRAPH and (
-                    not isinstance(execution_params, dict) or not valid_graph_id(execution_params.get("graph_id"))
-                ):
-                    await mark_invalid_route(session, run_id, user_id)
+                if routed and (error := route_error(execution_params)):
+                    await mark_invalid_route(session, run_id, user_id, error)
                     failed_threads_by_user.setdefault(user_id, set()).add(thread_id)
-                    invalid.append(run_id)
+                    invalid[run_id] = error
                     continue
 
                 params = dict(execution_params or {})
@@ -256,7 +255,7 @@ class LeaseReaper:
                     )
 
             for user_id, thread_ids in sorted(failed_threads_by_user.items()):
-                if settings.worker.WORKER_QUEUE_BY_GRAPH:
+                if routed:
                     await lock_failed_threads(session, thread_ids, user_id)
                 await set_thread_status_if_no_active_runs(
                     session,
@@ -270,14 +269,14 @@ class LeaseReaper:
                 outcome = RunOutcome(status="error", error={"error": "Error", "message": _MAX_RETRIES_ERROR})
                 report_run(job, outcome, run_id=job.identity.run_id)
 
-        for run_id in invalid:
-            await signal_invalid_route(run_id)
+        for run_id, error in invalid.items():
+            await signal_invalid_route(run_id, error)
         return retryable, exhausted
 
     @staticmethod
     async def _repair_queues(run_ids: list[str]) -> set[str]:
         pushed: set[str] = set()
-        groups = await pending_queues(run_ids)
+        groups = await route_pending_or_fail_invalid(run_ids)
         for key, candidates in groups.items():
             try:
                 client = redis_manager.get_client()

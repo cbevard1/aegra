@@ -130,7 +130,7 @@ Threaded pending runs have no backlog cap or expiry. Each instance scans Postgre
 
 ### Switch modes or roll back
 
-A legacy worker can claim any graph through PostgreSQL fallback even with separate Redis queues. In either direction, coordinate the change across the deployment.
+If each container uses its own `WORKER_QUEUE_KEY`, drain **every old queue** before choosing one shared prefix. Graph routing derives queue names from the stored graph ID, so recovery needs no per-run queue column. It cannot preserve arbitrary queue assignments. Legacy workers can still claim any graph through PostgreSQL fallback, so coordinate the switch in either direction.
 
 1. Pause submissions and scheduling.
 2. Drain pending and running work, then stop the old workers.
