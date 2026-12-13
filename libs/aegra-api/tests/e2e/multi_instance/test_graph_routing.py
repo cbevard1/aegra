@@ -20,11 +20,8 @@ async def test_submit_by_graph_and_assistant_through_one_api(tmp_path: Path) -> 
         instance(tmp_path, "specialist", ["analysis"]),
     ):
         for graph, pool in [("chat", "interactive"), ("summary", "interactive"), ("analysis", "specialist")]:
-            assistant = (
-                await api.post("/assistants", json={"graph_id": graph, "if_exists": "do_nothing"})
-                .raise_for_status()
-                .json()
-            )
+            created = await api.post("/assistants", json={"graph_id": graph, "if_exists": "do_nothing"})
+            assistant = created.raise_for_status().json()
             for identifier in (graph, assistant["assistant_id"]):
                 path = await submit(api, identifier)
                 output = (await api.get(f"{path}/join")).raise_for_status().json()

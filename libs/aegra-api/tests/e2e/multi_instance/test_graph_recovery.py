@@ -253,21 +253,29 @@ async def test_blocked_misdelivery_leaves_the_run_and_its_queue_untouched(tmp_pa
         run_id = path.split("/")[-1]
         assert await redis.lpop(f"{prefix}:analysis") == run_id
         processes: list[subprocess.Popen[bytes]] = []
-        async with instance(
-            tmp_path, "interactive", ["chat"], BG_JOB_TIMEOUT_SECS="12" if shutdown else "1", on_start=processes.append
+        async with (
+            instance(
+                tmp_path,
+                "interactive",
+                ["chat"],
+                BG_JOB_TIMEOUT_SECS="12" if shutdown else "1",
+                on_start=processes.append,
+            ),
+            db.transaction(),
         ):
-            async with db.transaction():
-                await db.execute("SELECT run_id FROM runs WHERE run_id=%s FOR UPDATE", (run_id,))
-                await redis.rpush(f"{prefix}:chat", run_id)
-                async with asyncio.timeout(5):
-                    while await redis.llen(f"{prefix}:chat"):
-                        await asyncio.sleep(0.05)
-                if shutdown:
-                    processes[-1].terminate()
-                # Keep the claim blocked beyond the execution or drain deadline.
+            await db.execute("SELECT run_id FROM runs WHERE run_id=%s FOR UPDATE", (run_id,))
+            await redis.rpush(f"{prefix}:chat", run_id)
+            async with asyncio.timeout(5):
+                while await redis.llen(f"{prefix}:chat"):
+                    await asyncio.sleep(0.05)
+            if shutdown:
+                processes[-1].terminate()
                 await asyncio.sleep(1.8)
-            if not shutdown:
-                marker = await submit(api, "chat")
+            else:
+                # The locked analysis row must not hold the only chat slot.
+                marker = await submit(api, "chat", token="available")
+                assert await redis.blpop(f"{prefix}:started", timeout=3) == (f"{prefix}:started", "available")
+                await redis.rpush(f"{prefix}:release", "go")
                 assert (await api.get(f"{marker}/join")).raise_for_status().json()["graph"] == "chat"
 
         assert (await api.get(path)).raise_for_status().json()["status"] == "pending"

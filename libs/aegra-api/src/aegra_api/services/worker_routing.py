@@ -58,7 +58,8 @@ async def fail_invalid_pending(run_id: str) -> None:
             await session.execute(
                 select(RunORM.thread_id, RunORM.user_id, RunORM.execution_params["graph_id"])
                 .where(RunORM.run_id == run_id, RunORM.status == "pending", RunORM.claimed_by.is_(None))
-                .with_for_update()
+                # A misplaced entry must not tie up a slot. The reaper retries locked invalid rows.
+                .with_for_update(skip_locked=True)
             )
         ).one_or_none()
         if row is None or valid_graph_id(row[2]):
