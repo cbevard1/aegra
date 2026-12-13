@@ -14,12 +14,15 @@ from redis.asyncio import Redis
 from sqlalchemy import delete, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from aegra_api.core import orm
 from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
+from aegra_api.core.redis_manager import redis_manager
 from aegra_api.services.langgraph_service import get_langgraph_service
+from aegra_api.services.lease_reaper import LeaseReaper
 from aegra_api.services.run_status import finalize_run
-from aegra_api.services.worker_executor import WorkerExecutor
+from aegra_api.services.worker_executor import WorkerExecutor, _push_back, _requeue_drained_runs
 from aegra_api.settings import settings
 from tests.e2e._utils import elog, get_e2e_client
 
@@ -376,6 +379,7 @@ async def test_retry_exhaustion_marks_run_and_thread_error() -> None:
         assert thread.status == "error"
 
         other_run, other_thread = await _read_state(*foreign)
+        elog("Foreign lease after local retry exhaustion", {"run_id": other_run.run_id, "status": other_run.status})
         assert other_run.status == "running"
         assert other_run.claimed_by == "other-worker"
         assert other_run.lease_expires_at == expired
@@ -396,7 +400,43 @@ async def test_worker_discards_misplaced_run_even_when_assistant_is_local(params
             assert await queue.execute_command("LPOS", settings.worker.WORKER_QUEUE_KEY, run_id) is None
 
         run, thread = await _read_state(thread_id, run_id)
+        elog("Misplaced delivery", {"run_id": run_id, "status": run.status})
         assert run.status == "pending"
         assert run.claimed_by is None
         assert run.execution_params == params
         assert thread.status == "busy"
+
+
+@pytest.mark.e2e
+@pytest.mark.prod_only
+async def test_fallback_recovery_and_shutdown_skip_older_foreign_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    graph_id = str(uuid4())
+    queue_key = f"test:jobs:{uuid4()}"
+    async with (
+        _seed_run(run_status="pending", thread_status="busy", execution_params={"graph_id": "other"}) as (
+            _,
+            foreign_id,
+        ),
+        _seed_run(run_status="pending", thread_status="busy", execution_params={"graph_id": graph_id}) as (_, local_id),
+        Redis.from_url(settings.redis.REDIS_URL, decode_responses=True) as queue,
+    ):
+        engine = create_async_engine(settings.db.database_url)
+        monkeypatch.setattr(orm, "async_session_maker", async_sessionmaker(engine, expire_on_commit=False))
+        monkeypatch.setattr(get_langgraph_service(), "list_graphs", lambda: {graph_id: "graph.py"})
+        monkeypatch.setattr(redis_manager, "get_client", lambda: queue)
+        monkeypatch.setattr(settings.worker, "WORKER_QUEUE_KEY", queue_key)
+        monkeypatch.setattr(settings.worker, "STUCK_PENDING_THRESHOLD_SECONDS", 0)
+        try:
+            assert await WorkerExecutor._poll_postgres() == local_id
+            await LeaseReaper()._reap()
+            assert await queue.execute_command("LRANGE", queue_key, 0, -1) == [local_id]
+            await queue.delete(queue_key)
+
+            await _push_back(foreign_id)
+            await _requeue_drained_runs([foreign_id, local_id])
+            handed_off = await queue.execute_command("LRANGE", queue_key, 0, -1)
+            elog("Shutdown handoff", handed_off)
+            assert handed_off == [local_id]
+        finally:
+            await queue.delete(queue_key)
+            await engine.dispose()

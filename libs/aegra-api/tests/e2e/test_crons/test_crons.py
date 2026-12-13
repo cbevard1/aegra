@@ -616,6 +616,7 @@ async def test_scheduler_leaves_unregistered_graph_due_while_local_cron_fires() 
         await _wait_for_tick_count(client=client, thread_id=thread_id, minimum=2, attempts=10)
 
         (pending,) = await client.crons.search(assistant_id=assistant_id)
+        elog("Unregistered graph cron after two local ticks", pending)
         assert pending["next_run_date"] == enabled["next_run_date"]
     finally:
         await client.threads.delete(thread_id)

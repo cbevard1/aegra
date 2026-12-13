@@ -28,7 +28,7 @@ from aegra_api.core.redis_manager import redis_manager
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.span_enrichment import merge_run_metadata, prepare_run_otel_trace, set_trace_context
 from aegra_api.services.base_executor import BaseExecutor
-from aegra_api.services.langgraph_service import get_langgraph_service
+from aegra_api.services.langgraph_service import get_langgraph_service, nonblank_graph_ids
 from aegra_api.services.run_executor import (
     _TIMEOUT_ERROR,
     _lease_loss_cancellations,
@@ -421,7 +421,7 @@ async def _load_webhook_job(run_id: str) -> RunJob | None:
 
 
 async def _get_run_identity(run_id: str) -> tuple[str, str] | None:
-    """Look up the thread and tenant identity for a run."""
+    """Return the thread and tenant only for a run with a locally registered graph."""
     maker = _get_session_maker()
     async with maker() as session:
         # A timeout or cancellation can interrupt an in-flight claim before eligibility is known.
@@ -430,6 +430,7 @@ async def _get_run_identity(run_id: str) -> tuple[str, str] | None:
         )
         row = result.one_or_none()
         if row is None:
+            logger.warning("Discarding missing or non-local run", run_id=run_id)
             return None
         return row.thread_id, row.user_id
 
@@ -451,7 +452,7 @@ class _LoadedRun:
 
 def local_run_filter() -> ColumnElement[bool]:
     # Compare JSONB directly so a malformed numeric ID cannot match a graph named "123".
-    graph_ids = [graph_id for graph_id in get_langgraph_service().list_graphs() if graph_id.strip()]
+    graph_ids = nonblank_graph_ids(get_langgraph_service().list_graphs())
     return RunORM.execution_params["graph_id"].in_(graph_ids)
 
 
@@ -493,7 +494,6 @@ async def _acquire_and_load(run_id: str, worker_name: str) -> _LoadedRun | None:
 async def _push_back(run_id: str) -> None:
     """Best-effort return of a dequeued-but-unstarted run to the queue."""
     if await _get_run_identity(run_id) is None:
-        logger.warning("Discarding missing or non-local run during shutdown", run_id=run_id)
         return
 
     try:
@@ -521,6 +521,8 @@ async def _requeue_drained_runs(run_ids: list[str]) -> None:
         reset_ids = [row[0] for row in result.fetchall()]
         await session.commit()
 
+    if skipped := set(run_ids).difference(reset_ids):
+        logger.warning("Skipping drain requeue for missing, finished or non-local runs", run_ids=sorted(skipped))
     if not reset_ids:
         return
 

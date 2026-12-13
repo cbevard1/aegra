@@ -327,10 +327,10 @@ All worker settings are configured via environment variables. See the [environme
 |:---------|:--------|:------------|
 | `REDIS_BROKER_ENABLED` | `false` | Enable Redis workers and broker |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URL |
-| `WORKER_QUEUE_KEY` | `aegra:jobs` | Redis job queue shared by replicas of one deployment |
-| `REDIS_CHANNEL_PREFIX` | `aegra:run:` | Shared prefix for events, replay and cancellation |
 | `WORKER_COUNT` | `3` | Worker loops per instance |
 | `N_JOBS_PER_WORKER` | `10` | Concurrent runs per worker loop |
+| `WORKER_QUEUE_KEY` | `aegra:jobs` | Redis job queue shared by replicas of one deployment |
+| `REDIS_CHANNEL_PREFIX` | `aegra:run:` | Shared prefix for events, replay and cancellation |
 | `BG_JOB_TIMEOUT_SECS` | `3600` | Max execution time per run (1 hour) |
 | `BG_JOB_MAX_RETRIES` | `3` | Max retry attempts before a crashed run is permanently failed |
 | `STUCK_PENDING_THRESHOLD_SECONDS` | `120` | How long a pending run can sit before the reaper re-enqueues it, if it is no longer in the job queue |
