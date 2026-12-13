@@ -487,23 +487,27 @@ class TestRestoreTraceContext:
 
 class TestWorkerExecutorSubmit:
     @pytest.mark.asyncio
-    async def test_pushes_run_id_to_redis(self) -> None:
-        mock_client = AsyncMock()
-        mock_client.rpush = AsyncMock()
+    @pytest.mark.parametrize(
+        ("prefix", "by_graph", "expected"),
+        [
+            ("aegra:jobs", False, "aegra:jobs"),
+            ("custom:", False, "custom:"),
+            ("aegra:jobs", True, "aegra:jobs:Graph.v2:beta-x"),
+            ("custom:", True, "custom::Graph.v2:beta-x"),
+        ],
+    )
+    async def test_pushes_run_id_to_redis(
+        self, monkeypatch: pytest.MonkeyPatch, *, prefix: str, by_graph: bool, expected: str
+    ) -> None:
+        client = AsyncMock()
+        monkeypatch.setattr(settings.worker, "WORKER_QUEUE_KEY", prefix)
+        monkeypatch.setattr(settings.worker, "WORKER_QUEUE_BY_GRAPH", by_graph)
+        job = _make_run_job(graph_id="Graph.v2:beta-x")
 
-        job = _make_run_job()
+        with patch(f"{MODULE}.redis_manager.get_client", return_value=client):
+            await WorkerExecutor().submit(job)
 
-        with (
-            patch(f"{MODULE}.redis_manager") as mock_redis,
-            patch(f"{MODULE}.settings") as mock_settings,
-        ):
-            mock_redis.get_client.return_value = mock_client
-            mock_settings.worker.WORKER_QUEUE_KEY = "aegra:jobs"
-
-            executor = WorkerExecutor()
-            await executor.submit(job)
-
-        mock_client.rpush.assert_awaited_once_with("aegra:jobs", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        client.rpush.assert_awaited_once_with(expected, job.identity.run_id)
 
 
 # ------------------------------------------------------------------
@@ -623,7 +627,7 @@ class TestExecuteAndRelease:
 
         registered_in_active: bool = False
 
-        async def mock_execute_with_lease(rid: str, wn: str) -> None:
+        async def mock_execute_with_lease(rid: str, wn: str, graph_id: str | None) -> None:
             nonlocal registered_in_active
             registered_in_active = run_id in active_runs
 
@@ -650,7 +654,7 @@ class TestExecuteAndRelease:
         executor = WorkerExecutor()
         timeout_marker_seen = False
 
-        async def slow_execute(rid: str, wn: str) -> None:
+        async def slow_execute(rid: str, wn: str, graph_id: str | None) -> None:
             nonlocal timeout_marker_seen
             try:
                 await asyncio.sleep(9999)
@@ -816,7 +820,7 @@ class TestExecuteAndRelease:
         allow_finalize = asyncio.Event()
         inner_cancelled = False
 
-        async def long_running(rid: str, worker_name: str) -> None:
+        async def long_running(rid: str, worker_name: str, graph_id: str | None) -> None:
             nonlocal inner_cancelled
             execution_started.set()
             try:
@@ -923,7 +927,7 @@ class TestDequeue:
 
     def _make_executor_with_blpop(self, blpop: AsyncMock) -> WorkerExecutor:
         executor = WorkerExecutor()
-        executor._poll_postgres = AsyncMock(return_value="from-postgres")  # type: ignore[method-assign]
+        executor._poll_postgres = AsyncMock(return_value=("from-postgres", None))  # type: ignore[method-assign]
         self._client = MagicMock()
         self._client.blpop = blpop
         return executor
@@ -936,7 +940,7 @@ class TestDequeue:
         with patch(f"{MODULE}.redis_manager.get_blocking_client", return_value=self._client):
             result = await executor._dequeue()
 
-        assert result == "run-123"
+        assert result == ("run-123", None)
         executor._poll_postgres.assert_not_awaited()
         blpop.assert_awaited_once()
         assert blpop.await_args.kwargs["timeout"] == settings.worker.BLPOP_TIMEOUT_SECONDS
@@ -966,7 +970,7 @@ class TestDequeue:
         ):
             result = await executor._dequeue()
 
-        assert result == "from-postgres"
+        assert result == ("from-postgres", None)
         executor._poll_postgres.assert_awaited_once()
         mock_warning.assert_called_once()
 
@@ -984,7 +988,7 @@ class TestDequeue:
         ):
             result = await executor._dequeue()
 
-        assert result == "from-postgres"
+        assert result == ("from-postgres", None)
         executor._poll_postgres.assert_awaited_once()
         mock_warning.assert_called_once()
 
@@ -1196,9 +1200,9 @@ class TestStopRequeuesDrainedRuns:
         executor = WorkerExecutor()
         executor._running = True
 
-        async def _dequeue_then_shutdown() -> str:
+        async def _dequeue_then_shutdown(graphs: list[str] | None) -> tuple[str, None]:
             executor._running = False
-            return run_id
+            return run_id, None
 
         executor._dequeue = _dequeue_then_shutdown  # type: ignore[method-assign]
 
@@ -1207,6 +1211,7 @@ class TestStopRequeuesDrainedRuns:
             patch(f"{MODULE}.settings") as mock_settings,
         ):
             mock_settings.worker.N_JOBS_PER_WORKER = 1
+            mock_settings.worker.WORKER_QUEUE_BY_GRAPH = False
             await executor._worker_loop("test-worker")
 
         mock_push_back.assert_awaited_once_with(run_id)

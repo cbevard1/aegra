@@ -19,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 import structlog
 from asgi_correlation_id import correlation_id
 from redis import RedisError
-from sqlalchemy import select, update
+from sqlalchemy import case, func, literal, select, update
 
 from aegra_api.core.active_runs import active_runs, explicit_run_cancellations
 from aegra_api.core.orm import Run as RunORM
@@ -28,6 +28,7 @@ from aegra_api.core.redis_manager import redis_manager
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.span_enrichment import merge_run_metadata, prepare_run_otel_trace, set_trace_context
 from aegra_api.services.base_executor import BaseExecutor
+from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.run_executor import (
     _TIMEOUT_ERROR,
     _lease_loss_cancellations,
@@ -107,11 +108,12 @@ class WorkerExecutor(BaseExecutor):
 
     async def submit(self, job: RunJob) -> None:
         client = redis_manager.get_client()
-        await client.rpush(settings.worker.WORKER_QUEUE_KEY, job.identity.run_id)  # type: ignore[arg-type]
+        queue_key = settings.worker.queue_key(job.identity.graph_id)
+        await client.rpush(queue_key, job.identity.run_id)  # type: ignore[arg-type]
         logger.info(
             "Enqueued run_id to job queue",
             run_id=job.identity.run_id,
-            queue=settings.worker.WORKER_QUEUE_KEY,
+            queue=queue_key,
         )
 
     # ------------------------------------------------------------------
@@ -223,6 +225,11 @@ class WorkerExecutor(BaseExecutor):
             max_concurrent=settings.worker.N_JOBS_PER_WORKER,
         )
 
+        graphs = list(get_langgraph_service().list_graphs()) if settings.worker.WORKER_QUEUE_BY_GRAPH else None
+        if graphs == []:
+            logger.warning("No graphs registered for worker", worker=worker_name)
+            return
+
         while self._running:
             try:
                 await semaphore.acquire()
@@ -231,11 +238,12 @@ class WorkerExecutor(BaseExecutor):
                     semaphore.release()
                     break
 
-                run_id = await self._dequeue()
-                if run_id is None:
+                candidate = await self._dequeue(graphs)
+                if candidate is None:
                     semaphore.release()
                     continue
 
+                run_id, graph_id = candidate
                 if not _is_valid_run_id(run_id):
                     logger.warning("Invalid run_id dequeued, discarding", value=run_id[:64])
                     semaphore.release()
@@ -248,7 +256,7 @@ class WorkerExecutor(BaseExecutor):
                     semaphore.release()
                     break
 
-                task = asyncio.create_task(self._execute_and_release(run_id, worker_name, semaphore))
+                task = asyncio.create_task(self._execute_and_release(run_id, worker_name, semaphore, graph_id))
                 self._job_tasks[task] = run_id
                 task.add_done_callback(lambda t: self._job_tasks.pop(t, None))
 
@@ -266,6 +274,7 @@ class WorkerExecutor(BaseExecutor):
         run_id: str,
         worker_name: str,
         semaphore: asyncio.Semaphore,
+        graph_id: str | None = None,
     ) -> None:
         """Execute a run with lease + timeout, then release the semaphore slot."""
         # Register in active_runs so cancel-on-disconnect and explicit
@@ -273,7 +282,7 @@ class WorkerExecutor(BaseExecutor):
         current_task = asyncio.current_task()
         if current_task is not None:
             active_runs[run_id] = current_task
-        execution_task = asyncio.create_task(self._execute_with_lease(run_id, worker_name))
+        execution_task = asyncio.create_task(self._execute_with_lease(run_id, worker_name, graph_id))
         try:
             done, _ = await asyncio.wait(
                 {execution_task},
@@ -324,26 +333,38 @@ class WorkerExecutor(BaseExecutor):
     # Job execution (lease + heartbeat)
     # ------------------------------------------------------------------
 
-    async def _dequeue(self) -> str | None:
+    async def _dequeue(self, graphs: list[str] | None = None) -> tuple[str, str | None] | None:
         """BLPOP on the blocking client. Any Redis error, timeout included, falls back to Postgres:
         the block may have popped a run whose reply never arrived."""
+        keys = [settings.worker.queue_key(graph) for graph in graphs] if graphs else [settings.worker.WORKER_QUEUE_KEY]
         try:
             client = redis_manager.get_blocking_client()
             result = await client.blpop(  # type: ignore[arg-type]
-                settings.worker.WORKER_QUEUE_KEY, timeout=settings.worker.BLPOP_TIMEOUT_SECONDS
+                keys, timeout=settings.worker.BLPOP_TIMEOUT_SECONDS
             )
-            if result is None:
-                return None
-            return result[1]
         except RedisError as exc:
             logger.warning("Redis BLPOP failed, falling back to Postgres poll", error=str(exc))
             await asyncio.sleep(settings.worker.POSTGRES_POLL_INTERVAL_SECONDS)
-            return await self._poll_postgres()
+            candidate = await self._poll_postgres(graphs)
+            if candidate is None:
+                return None
+            run_id, graph_id = candidate
+        else:
+            if result is None:
+                return None
+            key, run_id = result
+            graph_id = graphs[keys.index(key)] if graphs else None
 
-    async def _execute_with_lease(self, run_id: str, worker_name: str) -> None:
+        # Advance before claiming, even when the entry is stale or another worker wins.
+        if graphs and graph_id is not None:
+            next_index = graphs.index(graph_id) + 1
+            graphs[:] = graphs[next_index:] + graphs[:next_index]
+        return run_id, graph_id
+
+    async def _execute_with_lease(self, run_id: str, worker_name: str, graph_id: str | None = None) -> None:
         """Acquire lease, load job from DB, execute with heartbeat."""
         lease_acquired_at = datetime.now(UTC)
-        loaded = await _acquire_and_load(run_id, worker_name)
+        loaded = await _acquire_and_load(run_id, worker_name, graph_id)
         if loaded is None:
             logger.debug("Lease not acquired or job missing, skipping", run_id=run_id, worker=worker_name)
             return
@@ -390,17 +411,20 @@ class WorkerExecutor(BaseExecutor):
             )
 
     @staticmethod
-    async def _poll_postgres() -> str | None:
-        """Pick the oldest pending, unclaimed run from Postgres."""
+    async def _poll_postgres(graphs: list[str] | None) -> tuple[str, str | None] | None:
+        """Prefer the next eligible graph, then the oldest unclaimed run on that graph."""
+        stored_graph = RunORM.execution_params["graph_id"]
+        graph_id = stored_graph.astext if graphs else literal(None)
+        query = select(RunORM.run_id, graph_id).where(RunORM.status == "pending", RunORM.claimed_by.is_(None))
+        if graphs:
+            priority = case({graph: i for i, graph in enumerate(graphs)}, value=graph_id)
+            query = query.where(func.jsonb_typeof(stored_graph) == "string", graph_id.in_(graphs)).order_by(priority)
+
         maker = _get_session_maker()
         async with maker() as session:
-            run_id = await session.scalar(
-                select(RunORM.run_id)
-                .where(RunORM.status == "pending", RunORM.claimed_by.is_(None))
-                .order_by(RunORM.created_at.asc())
-                .limit(1)
-            )
-            return run_id
+            result = await session.execute(query.order_by(RunORM.created_at, RunORM.run_id).limit(1))
+            row = result.first()
+            return (row[0], row[1]) if row else None
 
 
 # ------------------------------------------------------------------
@@ -445,7 +469,7 @@ class _LoadedRun:
         self.trace = trace
 
 
-async def _acquire_and_load(run_id: str, worker_name: str) -> _LoadedRun | None:
+async def _acquire_and_load(run_id: str, worker_name: str, graph_id: str | None = None) -> _LoadedRun | None:
     """Acquire lease and load job in a single DB session.
 
     Combines the lease UPDATE + job SELECT into one session. If the row
@@ -453,16 +477,21 @@ async def _acquire_and_load(run_id: str, worker_name: str) -> _LoadedRun | None:
     releases the claim and marks the run as errored.
     """
     lease_until = datetime.now(UTC) + timedelta(seconds=settings.worker.LEASE_DURATION_SECONDS)
+    claim = update(RunORM).where(
+        RunORM.run_id == run_id,
+        RunORM.status == "pending",
+        RunORM.claimed_by.is_(None),
+    )
+    if settings.worker.WORKER_QUEUE_BY_GRAPH:
+        if graph_id is None or graph_id not in get_langgraph_service().list_graphs():
+            return None
+        stored_graph = RunORM.execution_params["graph_id"]
+        claim = claim.where(func.jsonb_typeof(stored_graph) == "string", stored_graph.astext == graph_id)
+
     maker = _get_session_maker()
     async with maker() as session:
         result = await session.execute(
-            update(RunORM)
-            .where(
-                RunORM.run_id == run_id,
-                RunORM.status == "pending",
-                RunORM.claimed_by.is_(None),
-            )
-            .values(claimed_by=worker_name, lease_expires_at=lease_until, status="running")
+            claim.values(claimed_by=worker_name, lease_expires_at=lease_until, status="running")
         )
         if result.rowcount == 0:  # type: ignore[union-attr]
             await session.rollback()
