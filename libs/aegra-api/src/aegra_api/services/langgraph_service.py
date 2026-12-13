@@ -12,7 +12,7 @@ import copy
 import importlib.util
 import json
 import sys
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -745,10 +745,6 @@ def get_langgraph_service() -> LangGraphService:
     if _langgraph_service is None:
         _langgraph_service = LangGraphService()
     return _langgraph_service
-
-
-def nonblank_graph_ids(graphs: Iterable[str]) -> list[str]:
-    return [graph_id for graph_id in graphs if graph_id.strip()]
 
 
 def inject_user_context(user: User | BaseUser | None, base_config: dict[str, Any] | None = None) -> dict[str, Any]:

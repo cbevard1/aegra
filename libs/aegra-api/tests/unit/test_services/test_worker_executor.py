@@ -22,9 +22,11 @@ from aegra_api.services.worker_executor import (
     _is_valid_run_id,
     _load_webhook_job,
     _LoadedRun,
+    _push_back,
     _release_lease,
     _requeue_drained_runs,
     _restore_trace_context,
+    local_run_filter,
 )
 from aegra_api.settings import settings
 
@@ -118,18 +120,26 @@ class TestIsValidRunId:
 # ------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("ids", [[], ["", "  ", "123", "local"]])
+def test_local_run_filter_matches_exact_registered_graph_ids(ids: list[str]) -> None:
+    with patch(f"{MODULE}.get_langgraph_service") as service:
+        service.return_value.list_graphs.return_value = dict.fromkeys(ids, "graph.py")
+        predicate = local_run_filter()
+
+    compiled = predicate.compile()
+    assert "runs.execution_params" in str(compiled)
+    assert "graph_id" in compiled.params.values()
+    assert ids in compiled.params.values()
+
+
 class TestAcquireAndLoad:
     @pytest.mark.asyncio
     async def test_returns_loaded_run_when_lease_acquired(self) -> None:
         run_orm = _make_run_orm()
         session = AsyncMock()
 
-        # First execute: UPDATE (lease acquisition)
-        update_result = MagicMock()
-        update_result.rowcount = 1
-        # Second call: scalar (SELECT run)
-        session.execute = AsyncMock(return_value=update_result)
-        session.scalar = AsyncMock(return_value=run_orm)
+        session.execute.return_value = MagicMock()
+        session.execute.return_value.scalar_one_or_none.return_value = run_orm
         session.commit = AsyncMock()
         maker = _make_session_maker(session)
 
@@ -145,10 +155,9 @@ class TestAcquireAndLoad:
     @pytest.mark.asyncio
     async def test_returns_none_when_lease_already_taken(self) -> None:
         session = AsyncMock()
-        update_result = MagicMock()
-        update_result.rowcount = 0
-        session.execute = AsyncMock(return_value=update_result)
-        session.rollback = AsyncMock()
+        session.execute.return_value = MagicMock()
+        session.execute.return_value.scalar_one_or_none.return_value = None
+        session.scalar.return_value = None
         maker = _make_session_maker(session)
 
         with patch(f"{MODULE}._get_session_maker", return_value=maker):
@@ -158,22 +167,56 @@ class TestAcquireAndLoad:
         session.rollback.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_returns_none_when_execution_params_is_none(self) -> None:
-        run_orm = _make_run_orm()
-        run_orm.execution_params = None
-
+    async def test_discards_foreign_delivery_without_running_or_requeueing(self) -> None:
         session = AsyncMock()
-        update_result = MagicMock()
-        update_result.rowcount = 1
-        session.execute = AsyncMock(return_value=update_result)
-        session.scalar = AsyncMock(return_value=run_orm)
-        session.commit = AsyncMock()
-        maker = _make_session_maker(session)
+        session.execute.return_value = MagicMock()
+        session.execute.return_value.scalar_one_or_none.return_value = None
+        session.scalar.return_value = False
 
-        with patch(f"{MODULE}._get_session_maker", return_value=maker):
-            result = await _acquire_and_load("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "worker-0")
+        with (
+            patch(f"{MODULE}._get_session_maker", return_value=_make_session_maker(session)),
+            patch(f"{MODULE}.execute_run") as execute,
+            patch(f"{MODULE}.redis_manager") as redis,
+            patch(f"{MODULE}.logger.warning") as warning,
+        ):
+            await WorkerExecutor()._execute_with_lease("foreign-run", "worker-0")
 
-        assert result is None
+        session.commit.assert_not_awaited()
+        warning.assert_called_once()
+        execute.assert_not_awaited()
+        redis.get_client.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_malformed_delivery_fails_its_thread_without_executing(self) -> None:
+        session = AsyncMock()
+        unclaimed, failed = MagicMock(), MagicMock()
+        unclaimed.scalar_one_or_none.return_value = None
+        session.scalar.return_value = True
+        failed.fetchall.return_value = [("bad-run", "thread", "user")]
+        session.execute.side_effect = [unclaimed, failed]
+
+        with (
+            patch(f"{MODULE}._get_session_maker", return_value=_make_session_maker(session)),
+            patch(f"{MODULE}.set_thread_status_if_no_active_runs") as reconcile,
+        ):
+            assert await _acquire_and_load("bad-run", "worker-0") is None
+
+        reconcile.assert_awaited_once_with(session, {"thread"}, "error", user_id="user")
+        session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_discards_delivery_without_local_identity() -> None:
+    session = AsyncMock()
+    session.execute.return_value = MagicMock()
+    session.execute.return_value.one_or_none.return_value = None
+    with (
+        patch(f"{MODULE}._get_session_maker", return_value=_make_session_maker(session)),
+        patch(f"{MODULE}.redis_manager") as redis,
+    ):
+        await _push_back("foreign-run")
+
+    redis.get_client.assert_not_called()
 
 
 # ------------------------------------------------------------------

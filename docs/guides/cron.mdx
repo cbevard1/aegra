@@ -33,11 +33,9 @@ See the [environment variables reference](/reference/environment-variables#cron-
 
 ## Sharing schedules across deployments
 
-Each scheduler claims only crons whose assistant currently uses a graph registered on that instance. When deployments share PostgreSQL tables, assign each graph ID to one deployment. Replicas of that deployment can share the same IDs. Upgrade every instance before relying on this behavior.
+Each scheduler claims only crons whose assistant currently uses a graph registered on that instance. A cron stays due while no instance serves its graph. When the graph returns, the scheduler fires the overdue cron once and calculates the next occurrence from the current time, skipping missed intervals.
 
-To move a schedule, stop serving the graph on the original deployment before registering the same graph ID on the destination. Keep the existing assistant and cron. A cron can remain due indefinitely while no instance serves its graph. When the graph returns, the scheduler fires the overdue cron once and computes the next occurrence from the current time. It skips missed intervals.
-
-Disable the graph's crons before permanently removing it. Reusing its ID for unrelated code would give that code the existing schedules.
+See [Sharing data across deployments](/guides/worker-architecture#sharing-data-across-deployments) for upgrades and for moving or retiring a graph with active schedules.
 
 ## Creating a stateless cron
 

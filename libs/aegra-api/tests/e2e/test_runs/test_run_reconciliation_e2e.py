@@ -14,15 +14,12 @@ from redis.asyncio import Redis
 from sqlalchemy import delete, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from aegra_api.core import orm
 from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
-from aegra_api.core.redis_manager import redis_manager
 from aegra_api.services.langgraph_service import get_langgraph_service
-from aegra_api.services.lease_reaper import LeaseReaper
 from aegra_api.services.run_status import finalize_run
-from aegra_api.services.worker_executor import WorkerExecutor, _push_back, _requeue_drained_runs
+from aegra_api.services.worker_executor import WorkerExecutor
 from aegra_api.settings import settings
 from tests.e2e._utils import elog, get_e2e_client
 
@@ -179,12 +176,14 @@ async def _wait_for_end_event(
 async def test_stale_owner_interruption_reconciles_run_thread_and_lease(
     endpoint: InterruptionEndpoint,
 ) -> None:
+    # Keep the reaper out of the race so only the interruption request can reconcile the expired lease.
     expired = datetime.now(UTC) - timedelta(minutes=1)
     async with _seed_run(
         run_status="running",
         thread_status="busy",
         claimed_by="dead-worker",
         lease_expires_at=expired,
+        execution_params={"graph_id": "other_deployment"},
     ) as (thread_id, run_id):
         async with httpx.AsyncClient(base_url=settings.app.SERVER_URL, timeout=10.0) as client:
             response = await _request_interruption(client, endpoint, thread_id, run_id)
@@ -206,14 +205,13 @@ async def test_stale_owner_interruption_reconciles_run_thread_and_lease(
 @pytest.mark.e2e
 @pytest.mark.prod_only
 async def test_stale_owner_interruption_closes_existing_stream() -> None:
-    # Expire the lease only right before the cancel: an expired lease seeded up front can be
-    # recovered by the background reaper while the stream starts, and the cancel then misses.
     live = datetime.now(UTC) + timedelta(minutes=1)
     async with _seed_run(
         run_status="running",
         thread_status="busy",
         claimed_by="delayed-worker",
         lease_expires_at=live,
+        execution_params={"graph_id": "other_deployment"},
     ) as (thread_id, run_id):
         stream_started = asyncio.Event()
         stream_task = asyncio.create_task(_wait_for_end_event(thread_id, run_id, stream_started))
@@ -237,6 +235,7 @@ async def test_stale_worker_cannot_overwrite_reconciled_interruption() -> None:
         thread_status="busy",
         claimed_by="delayed-worker",
         lease_expires_at=expired,
+        execution_params={"graph_id": "other_deployment"},
     ) as (thread_id, run_id):
         async with httpx.AsyncClient(base_url=settings.app.SERVER_URL, timeout=10.0) as client:
             response = await client.post(f"/threads/{thread_id}/runs/{run_id}/cancel")
@@ -389,8 +388,8 @@ async def test_retry_exhaustion_marks_run_and_thread_error() -> None:
 
 @pytest.mark.e2e
 @pytest.mark.prod_only
-@pytest.mark.parametrize("params", [{"graph_id": "other_deployment"}, None])
-async def test_worker_discards_misplaced_run_even_when_assistant_is_local(params: dict[str, str] | None) -> None:
+async def test_worker_discards_misplaced_run_even_when_assistant_is_local() -> None:
+    params = {"graph_id": "other_deployment"}
     async with _seed_run(run_status="pending", thread_status="busy", execution_params=params) as (thread_id, run_id):
         async with Redis.from_url(settings.redis.REDIS_URL, decode_responses=True) as queue:
             await queue.execute_command("RPUSH", settings.worker.WORKER_QUEUE_KEY, run_id)
@@ -409,34 +408,21 @@ async def test_worker_discards_misplaced_run_even_when_assistant_is_local(params
 
 @pytest.mark.e2e
 @pytest.mark.prod_only
-async def test_fallback_recovery_and_shutdown_skip_older_foreign_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    graph_id = str(uuid4())
-    queue_key = f"test:jobs:{uuid4()}"
-    async with (
-        _seed_run(run_status="pending", thread_status="busy", execution_params={"graph_id": "other"}) as (
-            _,
-            foreign_id,
-        ),
-        _seed_run(run_status="pending", thread_status="busy", execution_params={"graph_id": graph_id}) as (_, local_id),
-        Redis.from_url(settings.redis.REDIS_URL, decode_responses=True) as queue,
-    ):
-        engine = create_async_engine(settings.db.database_url)
-        monkeypatch.setattr(orm, "async_session_maker", async_sessionmaker(engine, expire_on_commit=False))
-        monkeypatch.setattr(get_langgraph_service(), "list_graphs", lambda: {graph_id: "graph.py"})
-        monkeypatch.setattr(redis_manager, "get_client", lambda: queue)
-        monkeypatch.setattr(settings.worker, "WORKER_QUEUE_KEY", queue_key)
-        monkeypatch.setattr(settings.worker, "STUCK_PENDING_THRESHOLD_SECONDS", 0)
-        try:
-            assert await WorkerExecutor._poll_postgres() == local_id
-            await LeaseReaper()._reap()
-            assert await queue.execute_command("LRANGE", queue_key, 0, -1) == [local_id]
-            await queue.delete(queue_key)
+@pytest.mark.parametrize("params", [None, {}, {"graph_id": None}, {"graph_id": 123}])
+async def test_worker_fails_run_and_thread_for_invalid_graph_id(params: dict[str, Any] | None) -> None:
+    async with _seed_run(run_status="pending", thread_status="busy", execution_params=params) as (thread_id, run_id):
+        async with Redis.from_url(settings.redis.REDIS_URL, decode_responses=True) as queue:
+            await queue.execute_command("RPUSH", settings.worker.WORKER_QUEUE_KEY, run_id)
 
-            await _push_back(foreign_id)
-            await _requeue_drained_runs([foreign_id, local_id])
-            handed_off = await queue.execute_command("LRANGE", queue_key, 0, -1)
-            elog("Shutdown handoff", handed_off)
-            assert handed_off == [local_id]
-        finally:
-            await queue.delete(queue_key)
-            await engine.dispose()
+        async with asyncio.timeout(10):
+            run, thread = await _read_state(thread_id, run_id)
+            while run.status == "pending":
+                await asyncio.sleep(0.1)
+                run, thread = await _read_state(thread_id, run_id)
+
+        elog("Invalid graph delivery", {"run_id": run_id, "status": run.status})
+        assert run.status == "error"
+        assert run.error_message and "graph_id" in run.error_message
+        assert run.claimed_by is None
+        assert run.lease_expires_at is None
+        assert thread.status == "error"

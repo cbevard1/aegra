@@ -101,11 +101,13 @@ Independent deployments can share PostgreSQL tables and the same Redis database.
 
 Submit new work to an API serving its graph. With a shared channel prefix, authorized clients can reconnect to retained run events or request cancellation through either API. Cancellation remains best effort. Replicas of a single deployment can keep the defaults.
 
-Workers claim, recover and hand off only runs whose saved `execution_params.graph_id` is registered locally. This also applies when workers poll PostgreSQL during Redis outages. Editing an assistant cannot redirect an existing run. A worker that dequeues a misplaced ID logs a warning and discards that queue entry. The owning deployment keeps its queued copy or restores a missing one after `STUCK_PENDING_THRESHOLD_SECONDS`.
+Workers use the saved `execution_params.graph_id` to claim, recover and hand off runs, including when polling PostgreSQL during Redis outages. Editing an assistant cannot redirect an existing run. If the saved ID is missing, null or a non-string value, the run fails. If the ID is a string, the run waits until a deployment registers that exact ID.
 
-- **Upgrade together.** Coordinate migrations and keep all deployments compatible with the shared schema. Upgrade every instance before relying on graph filtering. Older workers can still take another deployment’s runs.
-- **Move a graph.** Stop serving the graph on the old deployment before registering the same ID on the new one. Its pending runs, expired leases and schedules follow the ID. Overlapping registrations act like replicas, and reusing an ID for unrelated code can send it old work.
-- **Retire a graph.** Disable its crons and drain or cancel outstanding runs first. Without an owner, work can wait indefinitely. Runs without a usable saved graph ID also remain unresolved until an operator intervenes.
+During a rolling deployment, an older replica may dequeue a run for a newly added graph. It logs a warning and discards the queue entry. A replica serving the graph can restore a missing entry on its first reaper sweep after the run is `STUCK_PENDING_THRESHOLD_SECONDS` old (default 120 seconds from creation). Sweeps run every `REAPER_INTERVAL_SECONDS` (default 15 seconds). Recovery can take longer if replicas are unavailable or busy.
+
+- **Upgrade together.** Coordinate migrations and upgrade every instance before relying on graph filtering. Older versions can still claim another deployment’s runs and crons.
+- **Move a graph.** Stop serving it on the original deployment before registering the same ID on the destination. Pending runs, expired leases and schedules follow the ID. Keep the existing assistants and crons.
+- **Retire a graph.** Disable its crons and drain or cancel outstanding runs first. Reusing the ID for unrelated code can send it old work. Monitor pending runs, expired leases and overdue crons. They can wait indefinitely without an owner, and Aegra has no dedicated alert for this condition.
 
 ## Job lifecycle
 
@@ -333,7 +335,7 @@ All worker settings are configured via environment variables. See the [environme
 | `REDIS_CHANNEL_PREFIX` | `aegra:run:` | Shared prefix for events, replay and cancellation |
 | `BG_JOB_TIMEOUT_SECS` | `3600` | Max execution time per run (1 hour) |
 | `BG_JOB_MAX_RETRIES` | `3` | Max retry attempts before a crashed run is permanently failed |
-| `STUCK_PENDING_THRESHOLD_SECONDS` | `120` | How long a pending run can sit before the reaper re-enqueues it, if it is no longer in the job queue |
+| `STUCK_PENDING_THRESHOLD_SECONDS` | `120` | Minimum age in seconds since run creation before the reaper can re-enqueue a pending run missing from the job queue |
 | `LEASE_DURATION_SECONDS` | `30` | Lease TTL before reaper reclaims |
 | `HEARTBEAT_INTERVAL_SECONDS` | `10` | Lease extension frequency |
 | `REAPER_INTERVAL_SECONDS` | `15` | Expired lease scan frequency |

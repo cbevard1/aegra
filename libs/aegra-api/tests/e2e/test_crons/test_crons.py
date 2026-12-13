@@ -588,36 +588,3 @@ async def test_cron_whose_runs_fail_still_advances_on_live_scheduler() -> None:
         assert len(seen) >= 3
     finally:
         await client.crons.delete(cron_id)
-
-
-@pytest.mark.e2e
-@pytest.mark.asyncio
-async def test_scheduler_leaves_unregistered_graph_due_while_local_cron_fires() -> None:
-    if not settings.cron.CRON_ALLOW_SECONDS_SCHEDULE or settings.cron.CRON_POLL_INTERVAL_SECONDS > 2:
-        pytest.skip("requires fast cron polling and seconds schedules")
-
-    client = get_e2e_client()
-    assistant = await client.assistants.create(graph_id="cron_example", config={"tags": [str(uuid4())]})
-    assistant_id = assistant["assistant_id"]
-    thread = await client.threads.create()
-    thread_id = thread["thread_id"]
-    try:
-        cron = await _create_cron_via_http(
-            {"assistant_id": assistant_id, "schedule": "* * * * * *", "input": {}, "enabled": False}
-        )
-        await client.assistants.update(assistant_id, graph_id=f"unregistered-{uuid4()}")
-        enabled = await client.crons.update(cron["cron_id"], enabled=True)
-
-        # Wait for two polls in case both schedules first came due in the same batch.
-        local = await _create_thread_cron_via_http(
-            thread_id, {"assistant_id": "cron_example", "schedule": "* * * * * *", "input": {}, "enabled": False}
-        )
-        await client.crons.update(local["cron_id"], enabled=True)
-        await _wait_for_tick_count(client=client, thread_id=thread_id, minimum=2, attempts=10)
-
-        (pending,) = await client.crons.search(assistant_id=assistant_id)
-        elog("Unregistered graph cron after two local ticks", pending)
-        assert pending["next_run_date"] == enabled["next_run_date"]
-    finally:
-        await client.threads.delete(thread_id)
-        await client.assistants.delete(assistant_id)

@@ -29,7 +29,7 @@ from aegra_api.models.crons import (
     CronUpdate,
     OnRunCompleted,
 )
-from aegra_api.services.langgraph_service import LangGraphService, get_langgraph_service, nonblank_graph_ids
+from aegra_api.services.langgraph_service import LangGraphService, get_langgraph_service
 from aegra_api.services.webhook_policy import ensure_webhook_allowed
 from aegra_api.settings import settings
 from aegra_api.utils.assistants import resolve_assistant_id
@@ -488,7 +488,7 @@ class CronService:
             select(CronORM.cron_id)
             .join(AssistantORM, AssistantORM.assistant_id == CronORM.assistant_id)
             .where(
-                AssistantORM.graph_id.in_(nonblank_graph_ids(self._get_available_graphs())),
+                AssistantORM.graph_id.in_(self._get_available_graphs().keys()),
                 CronORM.enabled.is_(True),
                 CronORM.next_run_date <= now,
                 (CronORM.claimed_until.is_(None)) | (CronORM.claimed_until <= now),

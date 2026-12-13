@@ -19,7 +19,8 @@ from datetime import UTC, datetime, timedelta
 import structlog
 from asgi_correlation_id import correlation_id
 from redis import RedisError
-from sqlalchemy import ColumnElement, select, update
+from sqlalchemy import ColumnElement, and_, func, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from aegra_api.core.active_runs import active_runs, explicit_run_cancellations
 from aegra_api.core.orm import Run as RunORM
@@ -28,7 +29,7 @@ from aegra_api.core.redis_manager import redis_manager
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.span_enrichment import merge_run_metadata, prepare_run_otel_trace, set_trace_context
 from aegra_api.services.base_executor import BaseExecutor
-from aegra_api.services.langgraph_service import get_langgraph_service, nonblank_graph_ids
+from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.run_executor import (
     _TIMEOUT_ERROR,
     _lease_loss_cancellations,
@@ -36,7 +37,7 @@ from aegra_api.services.run_executor import (
     _timeout_cancellations,
     execute_run,
 )
-from aegra_api.services.run_status import finalize_run
+from aegra_api.services.run_status import finalize_run, set_thread_status_if_no_active_runs
 from aegra_api.services.webhook_delivery import job_for_run
 from aegra_api.settings import settings
 
@@ -44,6 +45,7 @@ logger = structlog.getLogger(__name__)
 
 # Terminal run states (kept local to avoid circular import with run_waiters -> executor)
 _TERMINAL_STATUSES = frozenset({"success", "error", "interrupted"})
+_MALFORMED_RUN_ERROR = "Run missing execution_params or invalid graph_id"
 _RUN_ID_PATTERN = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
@@ -306,7 +308,7 @@ class WorkerExecutor(BaseExecutor):
                         error_type="TimeoutError",
                         webhook_job=await _load_webhook_job(run_id),
                     )
-                    await _release_lease(run_id, worker_name)
+                await _release_lease(run_id, worker_name)
         except asyncio.CancelledError:
             logger.info("Job task cancelled", worker=worker_name, run_id=run_id)
             cleanup_task = asyncio.create_task(_cleanup_cancelled_execution(run_id, execution_task))
@@ -397,7 +399,11 @@ class WorkerExecutor(BaseExecutor):
         async with maker() as session:
             run_id = await session.scalar(
                 select(RunORM.run_id)
-                .where(RunORM.status == "pending", RunORM.claimed_by.is_(None), local_run_filter())
+                .where(
+                    RunORM.status == "pending",
+                    RunORM.claimed_by.is_(None),
+                    or_(local_run_filter(), malformed_run_filter()),
+                )
                 .order_by(RunORM.created_at.asc())
                 .limit(1)
             )
@@ -430,7 +436,6 @@ async def _get_run_identity(run_id: str) -> tuple[str, str] | None:
         )
         row = result.one_or_none()
         if row is None:
-            logger.warning("Discarding missing or non-local run", run_id=run_id)
             return None
         return row.thread_id, row.user_id
 
@@ -452,42 +457,65 @@ class _LoadedRun:
 
 def local_run_filter() -> ColumnElement[bool]:
     # Compare JSONB directly so a malformed numeric ID cannot match a graph named "123".
-    graph_ids = nonblank_graph_ids(get_langgraph_service().list_graphs())
+    graph_ids = list(get_langgraph_service().list_graphs())
     return RunORM.execution_params["graph_id"].in_(graph_ids)
+
+
+def malformed_run_filter() -> ColumnElement[bool]:
+    # IS DISTINCT FROM also catches SQL NULL when the column or key is missing.
+    return func.jsonb_typeof(RunORM.execution_params["graph_id"]).is_distinct_from("string")
+
+
+async def fail_malformed_runs(session: AsyncSession, eligible: ColumnElement[bool]) -> None:
+    """Fail unroutable runs only while still unclaimed or expired."""
+    result = await session.execute(
+        update(RunORM)
+        .where(eligible, malformed_run_filter())
+        .values(
+            status="error",
+            error_message=_MALFORMED_RUN_ERROR,
+            claimed_by=None,
+            lease_expires_at=None,
+            updated_at=datetime.now(UTC),
+        )
+        .returning(RunORM.run_id, RunORM.thread_id, RunORM.user_id)
+    )
+    threads_by_user: dict[str, set[str]] = {}
+    for run_id, thread_id, user_id in result.fetchall():
+        threads_by_user.setdefault(user_id, set()).add(thread_id)
+        logger.error(_MALFORMED_RUN_ERROR, run_id=run_id)
+    for user_id, thread_ids in threads_by_user.items():
+        await set_thread_status_if_no_active_runs(session, thread_ids, "error", user_id=user_id)
+    await session.commit()
 
 
 async def _acquire_and_load(run_id: str, worker_name: str) -> _LoadedRun | None:
     """Claim a pending run for a locally registered graph and load its saved job."""
     lease_until = datetime.now(UTC) + timedelta(seconds=settings.worker.LEASE_DURATION_SECONDS)
+    pending = and_(RunORM.run_id == run_id, RunORM.status == "pending", RunORM.claimed_by.is_(None))
+    local = local_run_filter()
     maker = _get_session_maker()
     async with maker() as session:
         result = await session.execute(
             update(RunORM)
-            .where(
-                RunORM.run_id == run_id,
-                RunORM.status == "pending",
-                local_run_filter(),
-                RunORM.claimed_by.is_(None),
-            )
+            .where(pending, local)
             .values(claimed_by=worker_name, lease_expires_at=lease_until, status="running")
+            .returning(RunORM)
         )
-        if result.rowcount == 0:  # type: ignore[union-attr]
-            misplaced = await session.scalar(
-                select(RunORM.run_id).where(RunORM.run_id == run_id, local_run_filter().is_not(True))
-            )
-            if misplaced is not None:
-                logger.warning("Discarding run for an unregistered or missing graph", run_id=run_id, worker=worker_name)
+        run_orm = result.scalar_one_or_none()
+        if run_orm is None:
+            malformed = await session.scalar(select(malformed_run_filter()).where(pending, local.is_not(True)))
+            if malformed is True:
+                await fail_malformed_runs(session, pending)
+                return None
+            if malformed is False:
+                logger.warning("Discarding run for an unregistered graph", run_id=run_id, worker=worker_name)
             await session.rollback()
             return None
 
-        run_orm = await session.scalar(select(RunORM).where(RunORM.run_id == run_id))
-        if run_orm is None or run_orm.execution_params is None:
-            await session.rollback()
-            return None
         await session.commit()
-
         job = RunJob.from_run_orm(run_orm)
-        trace = run_orm.execution_params.get("trace", {})
+        trace = (run_orm.execution_params or {}).get("trace", {})
         return _LoadedRun(job=job, trace=trace)
 
 

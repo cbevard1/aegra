@@ -32,9 +32,9 @@ class TestFindRecoverable:
     async def test_returns_crashed_and_stuck_separately(self) -> None:
         session = AsyncMock()
         crashed_result = MagicMock()
-        crashed_result.fetchall.return_value = [("run-1",)]
+        crashed_result.fetchall.return_value = [("run-1", False)]
         stuck_result = MagicMock()
-        stuck_result.fetchall.return_value = [("run-2",)]
+        stuck_result.fetchall.return_value = [("run-2", False)]
         session.execute = AsyncMock(side_effect=[crashed_result, stuck_result])
         maker = _make_session_maker(session)
 
