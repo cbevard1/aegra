@@ -21,12 +21,35 @@ from aegra_api.models.run_job import RunJob
 from aegra_api.observability.metrics import REAPER_RECOVERED_RUNS
 from aegra_api.services.run_status import set_thread_status_if_no_active_runs
 from aegra_api.services.webhook_delivery import RunOutcome, job_for_webhook, report_run
-from aegra_api.services.worker_routing import mark_invalid_route, pending_queues, signal_invalid_route, valid_graph_id
+from aegra_api.services.worker_routing import (
+    lock_failed_threads,
+    mark_invalid_route,
+    pending_queues,
+    signal_invalid_route,
+    valid_graph_id,
+)
 from aegra_api.settings import settings
 
 logger = structlog.getLogger(__name__)
 
 _MAX_RETRIES_ERROR = "Max retries exceeded after repeated worker failures"
+
+
+# Concurrent reapers must see one another's pushes. Scan the list once, even for large batches.
+_RESTORE_MISSING = """
+local queued, pushed = {}, {}
+for _, id in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
+    queued[id] = true
+end
+for _, id in ipairs(ARGV) do
+    if not queued[id] then
+        redis.call('RPUSH', KEYS[1], id)
+        queued[id] = true
+        pushed[#pushed + 1] = id
+    end
+end
+return pushed
+"""
 
 
 _ExpiredLeases = dict[str, tuple[str | None, datetime]]
@@ -74,23 +97,31 @@ class LeaseReaper:
         if not crashed and not stuck_pending:
             return
 
+        retryable: list[str] = []
         if crashed:
             logger.warning("Reaping crashed worker runs", count=len(crashed), run_ids=list(crashed))
             retryable, exhausted = await self._recover_crashed_runs(crashed)
             if exhausted:
                 REAPER_RECOVERED_RUNS.labels(outcome="crashed_exhausted").inc(len(exhausted))
-            if retryable:
-                pushed = await self._restore(retryable, check_queue=False)
-                REAPER_RECOVERED_RUNS.labels(outcome="crashed_retried").inc(len(pushed))
+        if settings.worker.WORKER_QUEUE_BY_GRAPH:
+            restored = await self._repair_queues([*retryable, *stuck_pending])
+            retried = len(restored.intersection(retryable))
+            lost = len(restored) - retried
+        else:
+            key = settings.worker.WORKER_QUEUE_KEY
+            retried = len(await self._reenqueue(key, retryable)) if retryable else 0
+            missing = await self._missing_from_queue(key, stuck_pending) if stuck_pending else []
+            lost = len(await self._reenqueue(key, missing)) if missing else 0
 
-        lost = await self._restore(stuck_pending, check_queue=True) if stuck_pending else []
+        if retried:
+            REAPER_RECOVERED_RUNS.labels(outcome="crashed_retried").inc(retried)
         if lost:
-            REAPER_RECOVERED_RUNS.labels(outcome="stuck_pending").inc(len(lost))
+            REAPER_RECOVERED_RUNS.labels(outcome="stuck_pending").inc(lost)
 
         logger.info(
             "Lease recovery complete",
             crashed_recovered=len(crashed),
-            stuck_reenqueued=len(lost),
+            stuck_reenqueued=lost,
         )
 
     @staticmethod
@@ -130,7 +161,7 @@ class LeaseReaper:
         max_retries = settings.worker.BG_JOB_MAX_RETRIES
         retryable: list[str] = []
         exhausted: list[str] = []
-        exhausted_threads_by_user: dict[str, set[str]] = {}
+        failed_threads_by_user: dict[str, set[str]] = {}
         failed_jobs: list[RunJob] = []
         invalid: list[str] = []
 
@@ -162,7 +193,8 @@ class LeaseReaper:
                 if settings.worker.WORKER_QUEUE_BY_GRAPH and (
                     not isinstance(execution_params, dict) or not valid_graph_id(execution_params.get("graph_id"))
                 ):
-                    await mark_invalid_route(session, run_id, thread_id, user_id)
+                    await mark_invalid_route(session, run_id, user_id)
+                    failed_threads_by_user.setdefault(user_id, set()).add(thread_id)
                     invalid.append(run_id)
                     continue
 
@@ -201,7 +233,7 @@ class LeaseReaper:
 
                 if is_exhausted:
                     exhausted.append(run_id)
-                    exhausted_threads_by_user.setdefault(user_id, set()).add(thread_id)
+                    failed_threads_by_user.setdefault(user_id, set()).add(thread_id)
                     failed_job = job_for_webhook(
                         params, run_id=run_id, thread_id=thread_id, assistant_id=assistant_id, created_at=created_at
                     )
@@ -222,7 +254,9 @@ class LeaseReaper:
                         max_retries=max_retries,
                     )
 
-            for user_id, thread_ids in exhausted_threads_by_user.items():
+            for user_id, thread_ids in sorted(failed_threads_by_user.items()):
+                if settings.worker.WORKER_QUEUE_BY_GRAPH:
+                    await lock_failed_threads(session, thread_ids, user_id)
                 await set_thread_status_if_no_active_runs(
                     session,
                     thread_ids,
@@ -239,17 +273,16 @@ class LeaseReaper:
             await signal_invalid_route(run_id)
         return retryable, exhausted
 
-    async def _restore(self, run_ids: list[str], *, check_queue: bool) -> list[str]:
-        if settings.worker.WORKER_QUEUE_BY_GRAPH:
-            groups = await pending_queues(run_ids)
-        else:
-            groups = {settings.worker.WORKER_QUEUE_KEY: run_ids}
-
-        pushed: list[str] = []
+    @staticmethod
+    async def _repair_queues(run_ids: list[str]) -> set[str]:
+        pushed: set[str] = set()
+        groups = await pending_queues(run_ids)
         for key, candidates in groups.items():
-            missing = await self._missing_from_queue(key, candidates) if check_queue else candidates
-            if missing:
-                pushed.extend(await self._reenqueue(key, missing))
+            try:
+                client = redis_manager.get_client()
+                pushed.update(await client.execute_command("EVAL", _RESTORE_MISSING, 1, key, *candidates))
+            except RedisError:
+                logger.warning("Redis unavailable during graph queue repair", queue=key)
         return pushed
 
     @staticmethod

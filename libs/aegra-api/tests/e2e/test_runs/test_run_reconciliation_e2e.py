@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import httpx
@@ -17,7 +17,7 @@ from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.services.run_status import finalize_run
-from aegra_api.services.worker_executor import WorkerExecutor
+from aegra_api.services.worker_executor import WorkerExecutor, _LoadedRun
 from aegra_api.settings import settings
 from tests.e2e._utils import elog
 
@@ -267,10 +267,8 @@ async def test_worker_timeout_cannot_overwrite_reconciled_interruption() -> None
         engine = create_async_engine(settings.db.database_url)
         maker = async_sessionmaker(engine, expire_on_commit=False)
         executor = WorkerExecutor()
-        semaphore = asyncio.Semaphore(1)
-        await semaphore.acquire()
 
-        async def slow_execution(_run_id: str, _worker_name: str) -> None:
+        async def slow_execution(_run_id: str, _worker_name: str, _loaded: _LoadedRun) -> None:
             await asyncio.sleep(60)
 
         try:
@@ -281,7 +279,7 @@ async def test_worker_timeout_cannot_overwrite_reconciled_interruption() -> None
                 patch("aegra_api.services.run_status._get_session_maker", return_value=maker),
             ):
                 mock_settings.worker.BG_JOB_TIMEOUT_SECS = 0.01
-                await executor._execute_and_release(run_id, "delayed-worker", semaphore)
+                await executor._run_claimed(run_id, "delayed-worker", MagicMock(spec=_LoadedRun))
         finally:
             await engine.dispose()
 

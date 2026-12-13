@@ -586,15 +586,16 @@ async def test_sweep_does_not_revoke_a_different_expired_claim(monkeypatch: pyte
     assert not any(call.args[0].is_update for call in session.execute.await_args_list)
 
 
-async def test_graph_sweep_reads_each_affected_queue_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    routes = [("a", "analysis"), ("b", "analysis"), ("c", "chat"), ("d", "chat")]
+async def test_graph_sweep_repairs_each_affected_queue_in_one_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    backlog = [str(i) for i in range(10000)]
+    routes = [(run_id, "analysis") for run_id in backlog] + [("c", "chat"), ("d", "chat")]
     session = AsyncMock()
     crashed, stuck = MagicMock(), MagicMock()
     crashed.fetchall.return_value = []
     stuck.fetchall.return_value = [(run_id,) for run_id, _ in routes]
     session.execute.side_effect = [crashed, stuck, routes]
     redis = AsyncMock()
-    redis.lrange.side_effect = lambda key, start, end: {"jobs:analysis": ["a", "d"], "jobs:chat": ["c"]}[key]
+    redis.execute_command.side_effect = [["0"], ["d"]]
     monkeypatch.setattr("aegra_api.services.lease_reaper._get_session_maker", lambda: _make_session_maker(session))
     monkeypatch.setattr("aegra_api.services.worker_routing._get_session_maker", lambda: _make_session_maker(session))
     monkeypatch.setattr("aegra_api.services.lease_reaper.redis_manager.get_client", lambda: redis)
@@ -604,8 +605,7 @@ async def test_graph_sweep_reads_each_affected_queue_once(monkeypatch: pytest.Mo
 
     await LeaseReaper()._reap()
 
-    assert sorted(call.args for call in redis.lrange.await_args_list) == [
-        ("jobs:analysis", 0, -1),
-        ("jobs:chat", 0, -1),
+    assert [call.args[3:] for call in redis.execute_command.await_args_list] == [
+        ("jobs:analysis", *backlog),
+        ("jobs:chat", "c", "d"),
     ]
-    assert sorted(call.args for call in redis.rpush.await_args_list) == [("jobs:analysis", "b"), ("jobs:chat", "d")]

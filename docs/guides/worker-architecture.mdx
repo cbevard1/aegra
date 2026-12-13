@@ -126,7 +126,7 @@ If the specialist pool scales to zero, threaded analysis runs stay `pending` und
 - **Stream.** POST stream and GET run stream return HTTP 200 with `text/event-stream`. After available replay, SSE keepalive comments continue past the wait deadline until execution events arrive. Disconnecting a GET leaves the run alone. POST requests cancellation on disconnect by default. Send `on_disconnect="continue"` to keep the run.
 - **Stateless calls.** Ephemeral threads have separate cleanup rules. For example, stateless wait deletes the thread after the response finishes unless you set `on_completion="keep"`. Use a persistent thread when you need to reconnect.
 
-Aegra sets no backlog cap or pending expiry for ordinary threaded runs. Each instance's reaper scans PostgreSQL and reads each affected Redis list in full once per sweep to check overdue runs. The cost grows with the combined lengths of those queues and the number of instances. Monitor queue lengths, oldest pending age and Redis and PostgreSQL storage. Limit submissions externally before an outage exhausts capacity.
+Aegra sets no backlog cap or pending expiry for ordinary threaded runs. Each instance's reaper scans PostgreSQL and reads each affected Redis list in full once per sweep to check overdue runs. Redis checks membership and restores missing entries atomically with `EVAL` so concurrent reapers do not add duplicate copies. Allow `EVAL`, `LRANGE` and `RPUSH` in the Redis ACL. The script blocks other Redis commands while it runs. Its cost grows with the combined lengths of those queues and the number of instances. Monitor queue lengths, oldest pending age and Redis and PostgreSQL storage. Limit submissions externally before an outage exhausts capacity.
 
 ### Switch modes or roll back
 

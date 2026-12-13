@@ -17,6 +17,7 @@ from aegra_api.services.run_executor import _shutdown_cancellations, _timeout_ca
 from aegra_api.services.worker_executor import (
     WorkerExecutor,
     _acquire_and_load,
+    _Candidate,
     _heartbeat_loop,
     _is_run_terminal,
     _is_valid_run_id,
@@ -134,7 +135,7 @@ class TestAcquireAndLoad:
         maker = _make_session_maker(session)
 
         with patch(f"{MODULE}._get_session_maker", return_value=maker):
-            result = await _acquire_and_load("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "worker-0")
+            result = await _acquire_and_load(_Candidate("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", None), "worker-0")
 
         assert result is not None
         assert isinstance(result, _LoadedRun)
@@ -152,7 +153,7 @@ class TestAcquireAndLoad:
         maker = _make_session_maker(session)
 
         with patch(f"{MODULE}._get_session_maker", return_value=maker):
-            result = await _acquire_and_load("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "worker-0")
+            result = await _acquire_and_load(_Candidate("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", None), "worker-0")
 
         assert result is None
         session.rollback.assert_awaited_once()
@@ -171,7 +172,7 @@ class TestAcquireAndLoad:
         maker = _make_session_maker(session)
 
         with patch(f"{MODULE}._get_session_maker", return_value=maker):
-            result = await _acquire_and_load("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "worker-0")
+            result = await _acquire_and_load(_Candidate("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", None), "worker-0")
 
         assert result is None
 
@@ -605,6 +606,10 @@ class TestWorkerExecutorStop:
 
 class TestExecuteAndRelease:
     @pytest.fixture(autouse=True)
+    def _claim(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(f"{MODULE}._acquire_and_load", AsyncMock(return_value=_LoadedRun(_make_run_job(), {})))
+
+    @pytest.fixture(autouse=True)
     def _clear_cancellation_state(self) -> Iterator[None]:
         active_runs.clear()
         explicit_run_cancellations.clear()
@@ -627,7 +632,7 @@ class TestExecuteAndRelease:
 
         registered_in_active: bool = False
 
-        async def mock_execute_with_lease(rid: str, wn: str, graph_id: str | None) -> None:
+        async def mock_execute_with_lease(rid: str, wn: str, loaded: _LoadedRun) -> None:
             nonlocal registered_in_active
             registered_in_active = run_id in active_runs
 
@@ -636,7 +641,7 @@ class TestExecuteAndRelease:
         with patch(f"{MODULE}.settings") as mock_settings:
             mock_settings.worker.BG_JOB_TIMEOUT_SECS = 60
 
-            await executor._execute_and_release(run_id, "worker-0", semaphore)
+            await executor._execute_and_release(_Candidate(run_id, None), "worker-0", semaphore)
 
         # Task was registered during execution
         assert registered_in_active is True
@@ -654,7 +659,7 @@ class TestExecuteAndRelease:
         executor = WorkerExecutor()
         timeout_marker_seen = False
 
-        async def slow_execute(rid: str, wn: str, graph_id: str | None) -> None:
+        async def slow_execute(rid: str, wn: str, loaded: _LoadedRun) -> None:
             nonlocal timeout_marker_seen
             try:
                 await asyncio.sleep(9999)
@@ -680,7 +685,7 @@ class TestExecuteAndRelease:
             mock_settings.worker.BG_JOB_TIMEOUT_SECS = 0.01  # Very short timeout
             mock_release.return_value = None
 
-            await executor._execute_and_release(run_id, "worker-0", semaphore)
+            await executor._execute_and_release(_Candidate(run_id, None), "worker-0", semaphore)
 
         mock_load.assert_awaited_once_with(run_id)
         mock_finalize.assert_awaited_once_with(
@@ -728,7 +733,7 @@ class TestExecuteAndRelease:
         ):
             mock_settings.worker.BG_JOB_TIMEOUT_SECS = 60
             with pytest.raises(asyncio.CancelledError):
-                await executor._execute_and_release(run_id, "worker-0", semaphore)
+                await executor._execute_and_release(_Candidate(run_id, None), "worker-0", semaphore)
 
         assert calls == ["load", "finalize"]
         assert mock_finalize.await_args.kwargs["webhook_job"] == "job"
@@ -755,7 +760,7 @@ class TestExecuteAndRelease:
         ):
             mock_settings.worker.BG_JOB_TIMEOUT_SECS = 60
             with pytest.raises(asyncio.CancelledError):
-                await executor._execute_and_release(run_id, "worker-0", semaphore)
+                await executor._execute_and_release(_Candidate(run_id, None), "worker-0", semaphore)
 
         mock_finalize.assert_awaited_once_with(
             run_id,
@@ -798,7 +803,7 @@ class TestExecuteAndRelease:
         ):
             mock_settings.worker.BG_JOB_TIMEOUT_SECS = 60
             with pytest.raises(asyncio.CancelledError):
-                await executor._execute_and_release(run_id, "worker-0", semaphore)
+                await executor._execute_and_release(_Candidate(run_id, None), "worker-0", semaphore)
 
         mock_log_exception.assert_called_once_with(
             "Failed to persist explicit run cancellation",
@@ -820,7 +825,7 @@ class TestExecuteAndRelease:
         allow_finalize = asyncio.Event()
         inner_cancelled = False
 
-        async def long_running(rid: str, worker_name: str, graph_id: str | None) -> None:
+        async def long_running(rid: str, worker_name: str, loaded: _LoadedRun) -> None:
             nonlocal inner_cancelled
             execution_started.set()
             try:
@@ -852,7 +857,7 @@ class TestExecuteAndRelease:
             patch(f"{MODULE}._load_webhook_job", new_callable=AsyncMock) as mock_load,
         ):
             mock_settings.worker.BG_JOB_TIMEOUT_SECS = 60
-            task = asyncio.create_task(executor._execute_and_release(run_id, "worker-0", semaphore))
+            task = asyncio.create_task(executor._execute_and_release(_Candidate(run_id, None), "worker-0", semaphore))
             await asyncio.wait_for(execution_started.wait(), timeout=1)
 
             task.cancel()
@@ -904,7 +909,6 @@ class TestExecuteWithLease:
         mock_loaded.trace = {}
 
         with (
-            patch(f"{MODULE}._acquire_and_load", new_callable=AsyncMock, return_value=mock_loaded),
             patch(f"{MODULE}._restore_trace_context"),
             patch(f"{MODULE}.execute_run", side_effect=long_running_job),
             patch(f"{MODULE}._heartbeat_loop", new_callable=AsyncMock),
@@ -914,7 +918,7 @@ class TestExecuteWithLease:
             # The CancelledError is caught internally by _execute_with_lease's
             # except block, so the task completes normally — but the inner
             # job_task must still have been cancelled.
-            task = asyncio.create_task(executor._execute_with_lease(run_id, "worker-0"))
+            task = asyncio.create_task(executor._execute_with_lease(run_id, "worker-0", mock_loaded))
             await asyncio.sleep(0.05)  # Let it start
             task.cancel()
             await task  # Completes normally (CancelledError is handled internally)
@@ -1087,7 +1091,7 @@ class TestStopRequeuesDrainedRuns:
         executor = WorkerExecutor()
         # Mapped at creation, deliberately absent from active_runs: a task
         # cancelled before it runs must still reach the requeue.
-        executor._job_tasks = {hung_task: "run-hung"}
+        executor._job_tasks = {hung_task: _Candidate("run-hung", None)}
 
         seen_in_flag_set: list[bool] = []
 
@@ -1123,7 +1127,10 @@ class TestStopRequeuesDrainedRuns:
         await asyncio.sleep(0)
 
         executor = WorkerExecutor()
-        executor._job_tasks = {hung_task: "run-hung", cancelled_task: "run-user-cancel"}
+        executor._job_tasks = {
+            hung_task: _Candidate("run-hung", None),
+            cancelled_task: _Candidate("run-user-cancel", None),
+        }
         explicit_run_cancellations.add("run-user-cancel")
 
         try:
@@ -1149,7 +1156,7 @@ class TestStopRequeuesDrainedRuns:
 
         quick_task = asyncio.create_task(_quick())
         executor = WorkerExecutor()
-        executor._job_tasks = {quick_task: "run-quick"}
+        executor._job_tasks = {quick_task: _Candidate("run-quick", None)}
 
         with (
             patch(f"{MODULE}._requeue_drained_runs", new_callable=AsyncMock) as mock_requeue,
@@ -1179,7 +1186,7 @@ class TestStopRequeuesDrainedRuns:
             events.append("requeue")
 
         executor = WorkerExecutor()
-        executor._job_tasks = {job_task: "run-hung"}
+        executor._job_tasks = {job_task: _Candidate("run-hung", None)}
         executor._worker_tasks = [loop_task]
 
         try:
@@ -1202,9 +1209,9 @@ class TestStopRequeuesDrainedRuns:
         executor = WorkerExecutor()
         executor._running = True
 
-        async def _dequeue_then_shutdown(graphs: list[str] | None) -> tuple[str, None]:
+        async def _dequeue_then_shutdown(graphs: list[str] | None) -> _Candidate:
             executor._running = False
-            return run_id, None
+            return _Candidate(run_id, None)
 
         executor._dequeue = _dequeue_then_shutdown  # type: ignore[method-assign]
 
@@ -1216,7 +1223,7 @@ class TestStopRequeuesDrainedRuns:
             mock_settings.worker.WORKER_QUEUE_BY_GRAPH = False
             await executor._worker_loop("test-worker")
 
-        mock_push_back.assert_awaited_once_with(run_id, None)
+        mock_push_back.assert_awaited_once_with(_Candidate(run_id, None))
         assert not executor._job_tasks
 
 
