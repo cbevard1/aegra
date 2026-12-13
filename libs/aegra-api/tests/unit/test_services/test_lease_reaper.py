@@ -65,8 +65,8 @@ class TestRecoverCrashedRuns:
         session = AsyncMock()
         locked = MagicMock()
         locked.fetchall.return_value = [
-            ("run-1", "thread-1", "user-1", {"_retry_count": 0}, "assistant-1", None),
-            ("run-2", "thread-2", "user-2", {"_retry_count": 1}, "assistant-1", None),
+            ("run-1", "thread-1", "user-1", {"graph_id": "agent", "_retry_count": 0}, "assistant-1", None),
+            ("run-2", "thread-2", "user-2", {"graph_id": "agent", "_retry_count": 1}, "assistant-1", None),
         ]
         updated_run_1 = MagicMock()
         updated_run_1.scalar_one_or_none.return_value = "run-1"
@@ -116,7 +116,7 @@ class TestRecoverCrashedRuns:
         session = AsyncMock()
         locked = MagicMock()
         locked.fetchall.return_value = [
-            ("run-1", "thread-1", "user-1", {"_retry_count": 1}, "assistant-1", None),
+            ("run-1", "thread-1", "user-1", {"graph_id": "agent", "_retry_count": 1}, "assistant-1", None),
         ]
         unchanged = MagicMock()
         unchanged.scalar_one_or_none.return_value = None
@@ -557,7 +557,7 @@ class TestRecoverCrashedRunsWebhook:
         mock_report.assert_not_called()
 
     async def test_unreadable_params_skip_the_webhook_without_failing_recovery(self) -> None:
-        params = {"behavior": {"webhook": "https://hooks.example.com/runs"}, "_retry_count": 1}
+        params = {"graph_id": "agent", "behavior": {"webhook": "https://hooks.example.com/runs"}, "_retry_count": 1}
 
         mock_report = await self._recover([("run-1", "thread-1", "user-1", params, "assistant-1", _CREATED_AT)])
 

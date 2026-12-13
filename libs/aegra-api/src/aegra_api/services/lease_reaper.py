@@ -21,6 +21,7 @@ from aegra_api.models.run_job import RunJob
 from aegra_api.observability.metrics import REAPER_RECOVERED_RUNS
 from aegra_api.services.run_status import set_thread_status_if_no_active_runs
 from aegra_api.services.webhook_delivery import RunOutcome, job_for_webhook, report_run
+from aegra_api.services.worker_executor import local_run_filter
 from aegra_api.settings import settings
 
 logger = structlog.getLogger(__name__)
@@ -106,6 +107,7 @@ class LeaseReaper:
             crashed_result = await session.execute(
                 select(RunORM.run_id).where(
                     RunORM.status == "running",
+                    local_run_filter(),
                     RunORM.lease_expires_at.isnot(None),
                     RunORM.lease_expires_at < now,
                 )
@@ -115,6 +117,7 @@ class LeaseReaper:
             stuck_result = await session.execute(
                 select(RunORM.run_id).where(
                     RunORM.status == "pending",
+                    local_run_filter(),
                     RunORM.claimed_by.is_(None),
                     RunORM.created_at < now - timedelta(seconds=settings.worker.STUCK_PENDING_THRESHOLD_SECONDS),
                 )
@@ -147,6 +150,7 @@ class LeaseReaper:
                 .where(
                     RunORM.run_id.in_(run_ids),
                     RunORM.status == "running",
+                    local_run_filter(),
                     RunORM.lease_expires_at < now,
                 )
                 .with_for_update(skip_locked=True)

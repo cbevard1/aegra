@@ -19,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 import structlog
 from asgi_correlation_id import correlation_id
 from redis import RedisError
-from sqlalchemy import select, update
+from sqlalchemy import ColumnElement, select, update
 
 from aegra_api.core.active_runs import active_runs, explicit_run_cancellations
 from aegra_api.core.orm import Run as RunORM
@@ -28,6 +28,7 @@ from aegra_api.core.redis_manager import redis_manager
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.span_enrichment import merge_run_metadata, prepare_run_otel_trace, set_trace_context
 from aegra_api.services.base_executor import BaseExecutor
+from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.run_executor import (
     _TIMEOUT_ERROR,
     _lease_loss_cancellations,
@@ -305,7 +306,7 @@ class WorkerExecutor(BaseExecutor):
                         error_type="TimeoutError",
                         webhook_job=await _load_webhook_job(run_id),
                     )
-                await _release_lease(run_id, worker_name)
+                    await _release_lease(run_id, worker_name)
         except asyncio.CancelledError:
             logger.info("Job task cancelled", worker=worker_name, run_id=run_id)
             cleanup_task = asyncio.create_task(_cleanup_cancelled_execution(run_id, execution_task))
@@ -396,7 +397,7 @@ class WorkerExecutor(BaseExecutor):
         async with maker() as session:
             run_id = await session.scalar(
                 select(RunORM.run_id)
-                .where(RunORM.status == "pending", RunORM.claimed_by.is_(None))
+                .where(RunORM.status == "pending", RunORM.claimed_by.is_(None), local_run_filter())
                 .order_by(RunORM.created_at.asc())
                 .limit(1)
             )
@@ -423,7 +424,10 @@ async def _get_run_identity(run_id: str) -> tuple[str, str] | None:
     """Look up the thread and tenant identity for a run."""
     maker = _get_session_maker()
     async with maker() as session:
-        result = await session.execute(select(RunORM.thread_id, RunORM.user_id).where(RunORM.run_id == run_id))
+        # A timeout or cancellation can interrupt an in-flight claim before eligibility is known.
+        result = await session.execute(
+            select(RunORM.thread_id, RunORM.user_id).where(RunORM.run_id == run_id, local_run_filter())
+        )
         row = result.one_or_none()
         if row is None:
             return None
@@ -445,13 +449,14 @@ class _LoadedRun:
         self.trace = trace
 
 
-async def _acquire_and_load(run_id: str, worker_name: str) -> _LoadedRun | None:
-    """Acquire lease and load job in a single DB session.
+def local_run_filter() -> ColumnElement[bool]:
+    # Compare JSONB directly so a malformed numeric ID cannot match a graph named "123".
+    graph_ids = [graph_id for graph_id in get_langgraph_service().list_graphs() if graph_id.strip()]
+    return RunORM.execution_params["graph_id"].in_(graph_ids)
 
-    Combines the lease UPDATE + job SELECT into one session. If the row
-    is missing execution_params (data corruption / pre-migration row),
-    releases the claim and marks the run as errored.
-    """
+
+async def _acquire_and_load(run_id: str, worker_name: str) -> _LoadedRun | None:
+    """Claim a pending run for a locally registered graph and load its saved job."""
     lease_until = datetime.now(UTC) + timedelta(seconds=settings.worker.LEASE_DURATION_SECONDS)
     maker = _get_session_maker()
     async with maker() as session:
@@ -460,35 +465,25 @@ async def _acquire_and_load(run_id: str, worker_name: str) -> _LoadedRun | None:
             .where(
                 RunORM.run_id == run_id,
                 RunORM.status == "pending",
+                local_run_filter(),
                 RunORM.claimed_by.is_(None),
             )
             .values(claimed_by=worker_name, lease_expires_at=lease_until, status="running")
         )
         if result.rowcount == 0:  # type: ignore[union-attr]
+            misplaced = await session.scalar(
+                select(RunORM.run_id).where(RunORM.run_id == run_id, local_run_filter().is_not(True))
+            )
+            if misplaced is not None:
+                logger.warning("Discarding run for an unregistered or missing graph", run_id=run_id, worker=worker_name)
             await session.rollback()
             return None
 
         run_orm = await session.scalar(select(RunORM).where(RunORM.run_id == run_id))
-        await session.commit()
-
         if run_orm is None or run_orm.execution_params is None:
-            logger.warning(
-                "Run not found or missing execution_params after lease, releasing claim",
-                run_id=run_id,
-                worker=worker_name,
-            )
-            await session.execute(
-                update(RunORM)
-                .where(RunORM.run_id == run_id, RunORM.claimed_by == worker_name)
-                .values(
-                    claimed_by=None,
-                    lease_expires_at=None,
-                    status="error",
-                    error_message="Run missing execution_params (data corruption or pre-migration row)",
-                )
-            )
-            await session.commit()
+            await session.rollback()
             return None
+        await session.commit()
 
         job = RunJob.from_run_orm(run_orm)
         trace = run_orm.execution_params.get("trace", {})
@@ -497,6 +492,10 @@ async def _acquire_and_load(run_id: str, worker_name: str) -> _LoadedRun | None:
 
 async def _push_back(run_id: str) -> None:
     """Best-effort return of a dequeued-but-unstarted run to the queue."""
+    if await _get_run_identity(run_id) is None:
+        logger.warning("Discarding missing or non-local run during shutdown", run_id=run_id)
+        return
+
     try:
         client = redis_manager.get_client()
         await client.rpush(settings.worker.WORKER_QUEUE_KEY, run_id)  # type: ignore[arg-type]
@@ -515,7 +514,7 @@ async def _requeue_drained_runs(run_ids: list[str]) -> None:
     async with maker() as session:
         result = await session.execute(
             update(RunORM)
-            .where(RunORM.run_id.in_(run_ids), RunORM.status.in_(["running", "pending"]))
+            .where(RunORM.run_id.in_(run_ids), RunORM.status.in_(["running", "pending"]), local_run_filter())
             .values(status="pending", claimed_by=None, lease_expires_at=None)
             .returning(RunORM.run_id)
         )

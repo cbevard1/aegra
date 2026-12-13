@@ -138,6 +138,7 @@ In dev mode (`REDIS_BROKER_ENABLED=false`), runs execute as in-process asyncio t
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `WORKER_QUEUE_KEY` | `aegra:jobs` | Redis job queue shared by replicas. Use a distinct key for each [independent deployment](/guides/worker-architecture#sharing-data-across-deployments). |
 | `WORKER_COUNT` | `3` | Number of worker loops per instance |
 | `N_JOBS_PER_WORKER` | `10` | Maximum concurrent runs per worker loop |
 | `BG_JOB_TIMEOUT_SECS` | `3600` | Maximum execution time per run (seconds) |
