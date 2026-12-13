@@ -15,11 +15,12 @@ import os
 import re
 import socket
 from datetime import UTC, datetime, timedelta
+from typing import NamedTuple
 
 import structlog
 from asgi_correlation_id import correlation_id
 from redis import RedisError
-from sqlalchemy import select, update
+from sqlalchemy import case, func, literal, select, update
 
 from aegra_api.core.active_runs import active_runs, explicit_run_cancellations
 from aegra_api.core.orm import Run as RunORM
@@ -28,6 +29,7 @@ from aegra_api.core.redis_manager import redis_manager
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.span_enrichment import merge_run_metadata, prepare_run_otel_trace, set_trace_context
 from aegra_api.services.base_executor import BaseExecutor
+from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.run_executor import (
     _TIMEOUT_ERROR,
     _lease_loss_cancellations,
@@ -37,6 +39,7 @@ from aegra_api.services.run_executor import (
 )
 from aegra_api.services.run_status import finalize_run
 from aegra_api.services.webhook_delivery import job_for_run
+from aegra_api.services.worker_routing import fail_invalid_pending, pending_queues, valid_graph_id
 from aegra_api.settings import settings
 
 logger = structlog.getLogger(__name__)
@@ -90,14 +93,18 @@ async def _await_cancellation_cleanup(cleanup_task: asyncio.Task[None]) -> None:
     await cleanup_task
 
 
+class _Candidate(NamedTuple):
+    run_id: str
+    graph_id: str | None
+
+
 class WorkerExecutor(BaseExecutor):
     """Dispatches runs via Redis List; workers consume with BLPOP + semaphore."""
 
     def __init__(self) -> None:
         self._worker_tasks: list[asyncio.Task[None]] = []
-        # Task -> run_id, mapped at creation: a task cancelled before it ever
-        # runs has no active_runs entry, yet its run still needs the drain requeue.
-        self._job_tasks: dict[asyncio.Task[None], str] = {}
+        # Keep the source graph through shutdown, including tasks cancelled before their first instruction.
+        self._job_tasks: dict[asyncio.Task[None], _Candidate] = {}
         self._running = False
         self._instance_id = f"{socket.gethostname()}-{os.getpid()}"
 
@@ -107,11 +114,12 @@ class WorkerExecutor(BaseExecutor):
 
     async def submit(self, job: RunJob) -> None:
         client = redis_manager.get_client()
-        await client.rpush(settings.worker.WORKER_QUEUE_KEY, job.identity.run_id)  # type: ignore[arg-type]
+        queue_key = settings.worker.queue_key(job.identity.graph_id)
+        await client.rpush(queue_key, job.identity.run_id)  # type: ignore[arg-type]
         logger.info(
             "Enqueued run_id to job queue",
             run_id=job.identity.run_id,
-            queue=settings.worker.WORKER_QUEUE_KEY,
+            queue=queue_key,
         )
 
     # ------------------------------------------------------------------
@@ -172,17 +180,21 @@ class WorkerExecutor(BaseExecutor):
 
         # Wait for in-flight job tasks to finish
         drained: list[str] = []
+        unclaimed: set[_Candidate] = set()
         if self._job_tasks:
             logger.info("Draining in-flight jobs", count=len(self._job_tasks))
             _, pending = await asyncio.wait(set(self._job_tasks), timeout=drain_timeout)
             if pending:
                 # Requeue drain survivors instead of finalizing work that a
                 # plain crash would recover (#474).
-                drained = [
-                    run_id
-                    for task, run_id in self._job_tasks.items()
-                    if task in pending and run_id not in explicit_run_cancellations
-                ]
+                for task in pending:
+                    candidate = self._job_tasks[task]
+                    if candidate.run_id in explicit_run_cancellations:
+                        continue
+                    if candidate.graph_id is not None and active_runs.get(candidate.run_id) is not task:
+                        unclaimed.add(candidate)
+                    else:
+                        drained.append(candidate.run_id)
                 _shutdown_cancellations.update(drained)
                 for task in pending:
                     task.cancel()
@@ -195,6 +207,9 @@ class WorkerExecutor(BaseExecutor):
         if self._worker_tasks:
             await asyncio.gather(*self._worker_tasks, return_exceptions=True)
 
+        for candidate in unclaimed:
+            if candidate.run_id not in drained:
+                await _push_back(candidate)
         if drained:
             await _requeue_drained_runs(drained)
 
@@ -223,6 +238,11 @@ class WorkerExecutor(BaseExecutor):
             max_concurrent=settings.worker.N_JOBS_PER_WORKER,
         )
 
+        graphs = list(get_langgraph_service().list_graphs()) if settings.worker.WORKER_QUEUE_BY_GRAPH else None
+        if graphs == []:
+            logger.warning("No graphs registered for worker", worker=worker_name)
+            return
+
         while self._running:
             try:
                 await semaphore.acquire()
@@ -231,11 +251,12 @@ class WorkerExecutor(BaseExecutor):
                     semaphore.release()
                     break
 
-                run_id = await self._dequeue()
-                if run_id is None:
+                candidate = await self._dequeue(graphs)
+                if candidate is None:
                     semaphore.release()
                     continue
 
+                run_id = candidate.run_id
                 if not _is_valid_run_id(run_id):
                     logger.warning("Invalid run_id dequeued, discarding", value=run_id[:64])
                     semaphore.release()
@@ -244,12 +265,12 @@ class WorkerExecutor(BaseExecutor):
                 if not self._running:
                     # Dequeued while shutdown was already underway: hand it back
                     # rather than start untracked work on a terminating instance.
-                    await _push_back(run_id)
+                    await _push_back(candidate)
                     semaphore.release()
                     break
 
-                task = asyncio.create_task(self._execute_and_release(run_id, worker_name, semaphore))
-                self._job_tasks[task] = run_id
+                task = asyncio.create_task(self._execute_and_release(candidate, worker_name, semaphore))
+                self._job_tasks[task] = candidate
                 task.add_done_callback(lambda t: self._job_tasks.pop(t, None))
 
             except asyncio.CancelledError:
@@ -263,21 +284,33 @@ class WorkerExecutor(BaseExecutor):
 
     async def _execute_and_release(
         self,
-        run_id: str,
+        candidate: _Candidate,
         worker_name: str,
         semaphore: asyncio.Semaphore,
     ) -> None:
-        """Execute a run with lease + timeout, then release the semaphore slot."""
-        # Register in active_runs so cancel-on-disconnect and explicit
-        # cancel can find and cancel this specific job task.
+        run_id = candidate.run_id
+        try:
+            # A blocked claim consumes the same budget as execution, but cannot finalize an unowned run.
+            deadline = asyncio.get_running_loop().time() + settings.worker.BG_JOB_TIMEOUT_SECS
+            async with asyncio.timeout_at(deadline):
+                loaded = await _acquire_and_load(candidate, worker_name)
+            if loaded is not None:
+                await self._run_claimed(run_id, worker_name, loaded, deadline)
+        except Exception:
+            logger.exception("Unexpected error in job execution", run_id=run_id)
+        finally:
+            semaphore.release()
+
+    async def _run_claimed(self, run_id: str, worker_name: str, loaded: "_LoadedRun", deadline: float) -> None:
+        # Only the successful claimant can register for cancellation.
         current_task = asyncio.current_task()
         if current_task is not None:
             active_runs[run_id] = current_task
-        execution_task = asyncio.create_task(self._execute_with_lease(run_id, worker_name))
+        execution_task = asyncio.create_task(self._execute_with_lease(run_id, worker_name, loaded))
         try:
             done, _ = await asyncio.wait(
                 {execution_task},
-                timeout=settings.worker.BG_JOB_TIMEOUT_SECS,
+                timeout=deadline - asyncio.get_running_loop().time(),
             )
             if execution_task in done:
                 await execution_task
@@ -311,43 +344,47 @@ class WorkerExecutor(BaseExecutor):
             cleanup_task = asyncio.create_task(_cleanup_cancelled_execution(run_id, execution_task))
             await _await_cancellation_cleanup(cleanup_task)
             raise
-        except Exception:
-            logger.exception("Unexpected error in job execution", run_id=run_id)
         finally:
-            _timeout_cancellations.discard(run_id)
-            _shutdown_cancellations.discard(run_id)
-            explicit_run_cancellations.discard(run_id)
-            active_runs.pop(run_id, None)
-            semaphore.release()
+            if active_runs.get(run_id) in (None, current_task):
+                _timeout_cancellations.discard(run_id)
+                _shutdown_cancellations.discard(run_id)
+                explicit_run_cancellations.discard(run_id)
+                active_runs.pop(run_id, None)
 
     # ------------------------------------------------------------------
     # Job execution (lease + heartbeat)
     # ------------------------------------------------------------------
 
-    async def _dequeue(self) -> str | None:
+    async def _dequeue(self, graphs: list[str] | None = None) -> _Candidate | None:
         """BLPOP on the blocking client. Any Redis error, timeout included, falls back to Postgres:
         the block may have popped a run whose reply never arrived."""
+        keys = [settings.worker.queue_key(graph) for graph in graphs] if graphs else [settings.worker.WORKER_QUEUE_KEY]
         try:
             client = redis_manager.get_blocking_client()
             result = await client.blpop(  # type: ignore[arg-type]
-                settings.worker.WORKER_QUEUE_KEY, timeout=settings.worker.BLPOP_TIMEOUT_SECONDS
+                keys, timeout=settings.worker.BLPOP_TIMEOUT_SECONDS
             )
-            if result is None:
-                return None
-            return result[1]
         except RedisError as exc:
             logger.warning("Redis BLPOP failed, falling back to Postgres poll", error=str(exc))
             await asyncio.sleep(settings.worker.POSTGRES_POLL_INTERVAL_SECONDS)
-            return await self._poll_postgres()
+            candidate = await self._poll_postgres(graphs)
+            if candidate is None:
+                return None
+            run_id, graph_id = candidate
+        else:
+            if result is None:
+                return None
+            key, run_id = result
+            graph_id = graphs[keys.index(key)] if graphs else None
 
-    async def _execute_with_lease(self, run_id: str, worker_name: str) -> None:
-        """Acquire lease, load job from DB, execute with heartbeat."""
+        # Advance before claiming, even when the entry is stale or another worker wins.
+        if graphs and graph_id is not None:
+            next_index = graphs.index(graph_id) + 1
+            graphs[:] = graphs[next_index:] + graphs[:next_index]
+        return _Candidate(run_id, graph_id)
+
+    async def _execute_with_lease(self, run_id: str, worker_name: str, loaded: "_LoadedRun") -> None:
         lease_acquired_at = datetime.now(UTC)
-        loaded = await _acquire_and_load(run_id, worker_name)
-        if loaded is None:
-            logger.debug("Lease not acquired or job missing, skipping", run_id=run_id, worker=worker_name)
-            return
-
         _restore_trace_context(run_id, loaded.job, loaded.trace)
         logger.info(
             "Worker picked up run",
@@ -390,17 +427,20 @@ class WorkerExecutor(BaseExecutor):
             )
 
     @staticmethod
-    async def _poll_postgres() -> str | None:
-        """Pick the oldest pending, unclaimed run from Postgres."""
+    async def _poll_postgres(graphs: list[str] | None) -> _Candidate | None:
+        """Prefer the next eligible graph, then the oldest unclaimed run on that graph."""
+        stored_graph = RunORM.execution_params["graph_id"]
+        graph_id = stored_graph.astext if graphs else literal(None)
+        query = select(RunORM.run_id, graph_id).where(RunORM.status == "pending", RunORM.claimed_by.is_(None))
+        if graphs:
+            priority = case({graph: i for i, graph in enumerate(graphs)}, value=graph_id)
+            query = query.where(func.jsonb_typeof(stored_graph) == "string", graph_id.in_(graphs)).order_by(priority)
+
         maker = _get_session_maker()
         async with maker() as session:
-            run_id = await session.scalar(
-                select(RunORM.run_id)
-                .where(RunORM.status == "pending", RunORM.claimed_by.is_(None))
-                .order_by(RunORM.created_at.asc())
-                .limit(1)
-            )
-            return run_id
+            result = await session.execute(query.order_by(RunORM.created_at, RunORM.run_id).limit(1))
+            row = result.first()
+            return _Candidate(row[0], row[1]) if row else None
 
 
 # ------------------------------------------------------------------
@@ -445,27 +485,35 @@ class _LoadedRun:
         self.trace = trace
 
 
-async def _acquire_and_load(run_id: str, worker_name: str) -> _LoadedRun | None:
+async def _acquire_and_load(candidate: _Candidate, worker_name: str) -> _LoadedRun | None:
     """Acquire lease and load job in a single DB session.
 
     Combines the lease UPDATE + job SELECT into one session. If the row
     is missing execution_params (data corruption / pre-migration row),
     releases the claim and marks the run as errored.
     """
+    run_id, graph_id = candidate
     lease_until = datetime.now(UTC) + timedelta(seconds=settings.worker.LEASE_DURATION_SECONDS)
+    claim = update(RunORM).where(
+        RunORM.run_id == run_id,
+        RunORM.status == "pending",
+        RunORM.claimed_by.is_(None),
+    )
+    if settings.worker.WORKER_QUEUE_BY_GRAPH:
+        if not valid_graph_id(graph_id) or graph_id not in get_langgraph_service().list_graphs():
+            return None
+        stored_graph = RunORM.execution_params["graph_id"]
+        claim = claim.where(func.jsonb_typeof(stored_graph) == "string", stored_graph.astext == graph_id)
+
     maker = _get_session_maker()
     async with maker() as session:
         result = await session.execute(
-            update(RunORM)
-            .where(
-                RunORM.run_id == run_id,
-                RunORM.status == "pending",
-                RunORM.claimed_by.is_(None),
-            )
-            .values(claimed_by=worker_name, lease_expires_at=lease_until, status="running")
+            claim.values(claimed_by=worker_name, lease_expires_at=lease_until, status="running")
         )
         if result.rowcount == 0:  # type: ignore[union-attr]
             await session.rollback()
+            if settings.worker.WORKER_QUEUE_BY_GRAPH:
+                await fail_invalid_pending(run_id)
             return None
 
         run_orm = await session.scalar(select(RunORM).where(RunORM.run_id == run_id))
@@ -495,11 +543,18 @@ async def _acquire_and_load(run_id: str, worker_name: str) -> _LoadedRun | None:
         return _LoadedRun(job=job, trace=trace)
 
 
-async def _push_back(run_id: str) -> None:
+async def _push_back(candidate: _Candidate) -> None:
     """Best-effort return of a dequeued-but-unstarted run to the queue."""
+    run_id, graph_id = candidate
+    queue = settings.worker.WORKER_QUEUE_KEY
+    if settings.worker.WORKER_QUEUE_BY_GRAPH:
+        groups = await pending_queues([run_id])
+        if graph_id is None or settings.worker.queue_key(graph_id) not in groups:
+            return
+        queue = settings.worker.queue_key(graph_id)
     try:
         client = redis_manager.get_client()
-        await client.rpush(settings.worker.WORKER_QUEUE_KEY, run_id)  # type: ignore[arg-type]
+        await client.rpush(queue, run_id)  # type: ignore[arg-type]
     except RedisError:
         # Row is still pending/unclaimed; the stuck-pending reaper recovers it.
         logger.warning("Could not push back dequeued run at shutdown", run_id=run_id)
@@ -515,7 +570,8 @@ async def _requeue_drained_runs(run_ids: list[str]) -> None:
     async with maker() as session:
         result = await session.execute(
             update(RunORM)
-            .where(RunORM.run_id.in_(run_ids), RunORM.status.in_(["running", "pending"]))
+            # Our jobs have released their leases. A new owner must keep its claim.
+            .where(RunORM.run_id.in_(run_ids), RunORM.status.in_(["running", "pending"]), RunORM.claimed_by.is_(None))
             .values(status="pending", claimed_by=None, lease_expires_at=None)
             .returning(RunORM.run_id)
         )
@@ -526,19 +582,14 @@ async def _requeue_drained_runs(run_ids: list[str]) -> None:
         return
 
     logger.info("Requeueing drained runs for another instance", count=len(reset_ids), run_ids=reset_ids)
-    pushed = 0
-    try:
-        client = redis_manager.get_client()
-        for run_id in reset_ids:
-            await client.rpush(settings.worker.WORKER_QUEUE_KEY, run_id)  # type: ignore[arg-type]
-            pushed += 1
-    except RedisError:
-        # Rows are already pending + unclaimed: the stuck-pending reaper or the
-        # Postgres poll fallback on a surviving instance picks them up.
-        logger.warning(
-            "Redis unavailable during drain requeue, reaper will recover",
-            run_ids=reset_ids[pushed:],
-        )
+    groups = await pending_queues(reset_ids)
+    for key, ids in groups.items():
+        try:
+            client = redis_manager.get_client()
+            for run_id in ids:
+                await client.rpush(key, run_id)  # type: ignore[arg-type]
+        except RedisError:
+            logger.warning("Redis unavailable during drain requeue, reaper will recover", queue=key)
 
 
 async def _release_lease(run_id: str, worker_name: str) -> None:

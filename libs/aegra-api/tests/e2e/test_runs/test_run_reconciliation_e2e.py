@@ -10,14 +10,16 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from redis.asyncio import Redis
 from sqlalchemy import delete, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
+from aegra_api.services.lease_reaper import LeaseReaper
 from aegra_api.services.run_status import finalize_run
-from aegra_api.services.worker_executor import WorkerExecutor
+from aegra_api.services.worker_executor import WorkerExecutor, _acquire_and_load, _Candidate, _LoadedRun
 from aegra_api.settings import settings
 from tests.e2e._utils import elog
 
@@ -262,26 +264,63 @@ async def test_stale_worker_cannot_overwrite_reconciled_interruption() -> None:
 
 @pytest.mark.e2e
 @pytest.mark.prod_only
+async def test_routed_repair_poll_and_claim(monkeypatch: pytest.MonkeyPatch) -> None:
+    graph, other = str(uuid4()), str(uuid4())
+    params = {"graph_id": graph, "user": {"identity": "anonymous"}, "execution": {}, "behavior": {}}
+    monkeypatch.setattr(settings.worker, "WORKER_QUEUE_BY_GRAPH", True)
+    key = settings.worker.queue_key(graph)
+    async with (
+        _seed_run(run_status="pending", thread_status="busy", execution_params=params) as (thread_id, run_id),
+        Redis.from_url(settings.redis.REDIS_URL, decode_responses=True) as redis,
+    ):
+        engine = create_async_engine(settings.db.database_url)
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            with (
+                patch("aegra_api.services.worker_executor._get_session_maker", return_value=maker),
+                patch("aegra_api.services.worker_routing._get_session_maker", return_value=maker),
+                patch("aegra_api.services.lease_reaper.redis_manager.get_client", return_value=redis),
+                patch("aegra_api.services.worker_executor.get_langgraph_service") as service,
+            ):
+                service.return_value.list_graphs.return_value = [other, graph]
+                await asyncio.gather(LeaseReaper._repair_queues([run_id]), LeaseReaper._repair_queues([run_id]))
+                assert await redis.lrange(key, 0, -1) == [run_id]
+                assert await WorkerExecutor._poll_postgres([other]) is None
+                candidate = await WorkerExecutor._poll_postgres([other, graph])
+                assert candidate == _Candidate(run_id, graph)
+                assert await _acquire_and_load(_Candidate(run_id, other), "misplaced") is None
+                first, second = await asyncio.gather(
+                    _acquire_and_load(candidate, "first"), _acquire_and_load(candidate, "second")
+                )
+                assert (first is None) != (second is None)
+                run, _ = await _read_state(thread_id, run_id)
+                assert run.claimed_by == ("second" if first is None else "first")
+        finally:
+            await redis.delete(key)
+            await engine.dispose()
+
+
+@pytest.mark.e2e
+@pytest.mark.prod_only
 async def test_worker_timeout_cannot_overwrite_reconciled_interruption() -> None:
     async with _seed_run(run_status="interrupted", thread_status="idle") as (thread_id, run_id):
         engine = create_async_engine(settings.db.database_url)
         maker = async_sessionmaker(engine, expire_on_commit=False)
         executor = WorkerExecutor()
-        semaphore = asyncio.Semaphore(1)
-        await semaphore.acquire()
 
-        async def slow_execution(_run_id: str, _worker_name: str) -> None:
+        async def slow_execution(_run_id: str, _worker_name: str, _loaded: _LoadedRun) -> None:
             await asyncio.sleep(60)
 
         try:
             with (
                 patch.object(executor, "_execute_with_lease", side_effect=slow_execution),
+                patch("aegra_api.services.worker_executor._acquire_and_load"),
                 patch("aegra_api.services.worker_executor.settings") as mock_settings,
                 patch("aegra_api.services.worker_executor._get_session_maker", return_value=maker),
                 patch("aegra_api.services.run_status._get_session_maker", return_value=maker),
             ):
                 mock_settings.worker.BG_JOB_TIMEOUT_SECS = 0.01
-                await executor._execute_and_release(run_id, "delayed-worker", semaphore)
+                await executor._execute_and_release(_Candidate(run_id, None), "delayed-worker", asyncio.Semaphore(0))
         finally:
             await engine.dispose()
 

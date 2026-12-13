@@ -233,7 +233,7 @@ class TestCancelledRunWebhook:
         assert kept["test-run-123"].status == "interrupted"
 
     def test_cancel_before_the_worker_enters_execution_is_reported_by_the_endpoint(self) -> None:
-        # A worker lists the run in active_runs before taking its lease; after this cancel it never executes it.
+        # A registered task cancelled before execute_run starts cannot deliver its own report.
         kept: dict[str, RunOutcome] = {}
 
         mock_notify = self._cancel(reconciled=True, listed_in_active_runs=True, kept=kept)

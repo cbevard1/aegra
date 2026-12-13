@@ -364,6 +364,7 @@ class WorkerSettings(EnvBase):
     WORKER_COUNT: int = 3
     N_JOBS_PER_WORKER: int = 10
     WORKER_QUEUE_KEY: str = "aegra:jobs"
+    WORKER_QUEUE_BY_GRAPH: bool = False
     # The read timeout must outlast the block: a client that gives up first drops the reply
     # of a job Redis already popped, stranding the run until the reaper.
     BLPOP_TIMEOUT_SECONDS: int = Field(default=5, gt=0)  # 0 makes Redis block forever
@@ -382,6 +383,11 @@ class WorkerSettings(EnvBase):
     REAPER_INTERVAL_SECONDS: int = 15
     STUCK_PENDING_THRESHOLD_SECONDS: int = 120
     POSTGRES_POLL_INTERVAL_SECONDS: int = 5
+
+    def queue_key(self, graph_id: str) -> str:
+        if self.WORKER_QUEUE_BY_GRAPH:
+            return f"{self.WORKER_QUEUE_KEY}:{graph_id}"
+        return self.WORKER_QUEUE_KEY
 
     @model_validator(mode="after")
     def _validate_lease_timing(self) -> "WorkerSettings":
@@ -407,7 +413,7 @@ class CronSettings(EnvBase):
     Controls the background scheduler that fires cron jobs.
     """
 
-    CRON_ENABLED: bool = True
+    CRON_ENABLED: bool | None = None
     CRON_POLL_INTERVAL_SECONDS: int = 60
     # Maximum lease duration for an in-flight cron firing. Once a cron is
     # claimed by ``get_due_crons`` its ``claimed_until`` is set to
@@ -497,10 +503,22 @@ class Settings:
         self.observability = ObservabilitySettings()
         self.redis = RedisSettings()
         self.worker = WorkerSettings()
+        if self.worker.WORKER_QUEUE_BY_GRAPH and not self.redis.REDIS_BROKER_ENABLED:
+            raise ValueError(
+                "WORKER_QUEUE_BY_GRAPH=true requires REDIS_BROKER_ENABLED=true. "
+                "Enable Redis or set WORKER_QUEUE_BY_GRAPH=false for local execution."
+            )
         self.cron = CronSettings()
         self.thread_ttl = ThreadTTLSettings()
         self.checkpointer = CheckpointerSettings()
         self.event_streaming = EventStreamingSettings()
+
+    @property
+    def cron_enabled(self) -> bool:
+        if self.cron.CRON_ENABLED is not None:
+            return self.cron.CRON_ENABLED
+        # Workers with partial graph registries could claim schedules they cannot fire.
+        return not (self.worker.WORKER_QUEUE_BY_GRAPH and self.worker.WORKER_COUNT > 0)
 
 
 settings = Settings()

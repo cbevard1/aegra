@@ -17,6 +17,7 @@ from aegra_api.services.run_executor import _shutdown_cancellations, _timeout_ca
 from aegra_api.services.worker_executor import (
     WorkerExecutor,
     _acquire_and_load,
+    _Candidate,
     _heartbeat_loop,
     _is_run_terminal,
     _is_valid_run_id,
@@ -134,7 +135,7 @@ class TestAcquireAndLoad:
         maker = _make_session_maker(session)
 
         with patch(f"{MODULE}._get_session_maker", return_value=maker):
-            result = await _acquire_and_load("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "worker-0")
+            result = await _acquire_and_load(_Candidate("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", None), "worker-0")
 
         assert result is not None
         assert isinstance(result, _LoadedRun)
@@ -152,7 +153,7 @@ class TestAcquireAndLoad:
         maker = _make_session_maker(session)
 
         with patch(f"{MODULE}._get_session_maker", return_value=maker):
-            result = await _acquire_and_load("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "worker-0")
+            result = await _acquire_and_load(_Candidate("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", None), "worker-0")
 
         assert result is None
         session.rollback.assert_awaited_once()
@@ -171,7 +172,7 @@ class TestAcquireAndLoad:
         maker = _make_session_maker(session)
 
         with patch(f"{MODULE}._get_session_maker", return_value=maker):
-            result = await _acquire_and_load("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "worker-0")
+            result = await _acquire_and_load(_Candidate("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", None), "worker-0")
 
         assert result is None
 
@@ -487,23 +488,27 @@ class TestRestoreTraceContext:
 
 class TestWorkerExecutorSubmit:
     @pytest.mark.asyncio
-    async def test_pushes_run_id_to_redis(self) -> None:
-        mock_client = AsyncMock()
-        mock_client.rpush = AsyncMock()
+    @pytest.mark.parametrize(
+        ("prefix", "by_graph", "expected"),
+        [
+            ("aegra:jobs", False, "aegra:jobs"),
+            ("custom:", False, "custom:"),
+            ("aegra:jobs", True, "aegra:jobs:Graph.v2:beta-x"),
+            ("custom:", True, "custom::Graph.v2:beta-x"),
+        ],
+    )
+    async def test_pushes_run_id_to_redis(
+        self, monkeypatch: pytest.MonkeyPatch, *, prefix: str, by_graph: bool, expected: str
+    ) -> None:
+        client = AsyncMock()
+        monkeypatch.setattr(settings.worker, "WORKER_QUEUE_KEY", prefix)
+        monkeypatch.setattr(settings.worker, "WORKER_QUEUE_BY_GRAPH", by_graph)
+        job = _make_run_job(graph_id="Graph.v2:beta-x")
 
-        job = _make_run_job()
+        with patch(f"{MODULE}.redis_manager.get_client", return_value=client):
+            await WorkerExecutor().submit(job)
 
-        with (
-            patch(f"{MODULE}.redis_manager") as mock_redis,
-            patch(f"{MODULE}.settings") as mock_settings,
-        ):
-            mock_redis.get_client.return_value = mock_client
-            mock_settings.worker.WORKER_QUEUE_KEY = "aegra:jobs"
-
-            executor = WorkerExecutor()
-            await executor.submit(job)
-
-        mock_client.rpush.assert_awaited_once_with("aegra:jobs", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        client.rpush.assert_awaited_once_with(expected, job.identity.run_id)
 
 
 # ------------------------------------------------------------------
@@ -601,6 +606,10 @@ class TestWorkerExecutorStop:
 
 class TestExecuteAndRelease:
     @pytest.fixture(autouse=True)
+    def _claim(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(f"{MODULE}._acquire_and_load", AsyncMock(return_value=_LoadedRun(_make_run_job(), {})))
+
+    @pytest.fixture(autouse=True)
     def _clear_cancellation_state(self) -> Iterator[None]:
         active_runs.clear()
         explicit_run_cancellations.clear()
@@ -623,7 +632,7 @@ class TestExecuteAndRelease:
 
         registered_in_active: bool = False
 
-        async def mock_execute_with_lease(rid: str, wn: str) -> None:
+        async def mock_execute_with_lease(rid: str, wn: str, loaded: _LoadedRun) -> None:
             nonlocal registered_in_active
             registered_in_active = run_id in active_runs
 
@@ -632,7 +641,7 @@ class TestExecuteAndRelease:
         with patch(f"{MODULE}.settings") as mock_settings:
             mock_settings.worker.BG_JOB_TIMEOUT_SECS = 60
 
-            await executor._execute_and_release(run_id, "worker-0", semaphore)
+            await executor._execute_and_release(_Candidate(run_id, None), "worker-0", semaphore)
 
         # Task was registered during execution
         assert registered_in_active is True
@@ -640,6 +649,26 @@ class TestExecuteAndRelease:
         assert run_id not in active_runs
         # Semaphore was released
         assert not semaphore.locked()
+
+    @pytest.mark.asyncio
+    async def test_blocked_claim_releases_slot_without_finalizing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        semaphore = asyncio.Semaphore(0)
+        monkeypatch.setattr(settings.worker, "BG_JOB_TIMEOUT_SECS", 0.01)
+
+        async def blocked(*args: object) -> None:
+            await asyncio.Event().wait()
+
+        with (
+            patch(f"{MODULE}._acquire_and_load", side_effect=blocked) as acquire,
+            patch(f"{MODULE}._get_run_identity") as identity,
+            patch(f"{MODULE}.finalize_run") as finalize,
+        ):
+            async with asyncio.timeout(1):
+                await WorkerExecutor()._execute_and_release(_Candidate("run", None), "worker", semaphore)
+        acquire.assert_awaited_once()
+        assert not semaphore.locked()
+        identity.assert_not_awaited()
+        finalize.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_handles_timeout_error(self) -> None:
@@ -650,7 +679,7 @@ class TestExecuteAndRelease:
         executor = WorkerExecutor()
         timeout_marker_seen = False
 
-        async def slow_execute(rid: str, wn: str) -> None:
+        async def slow_execute(rid: str, wn: str, loaded: _LoadedRun) -> None:
             nonlocal timeout_marker_seen
             try:
                 await asyncio.sleep(9999)
@@ -676,7 +705,7 @@ class TestExecuteAndRelease:
             mock_settings.worker.BG_JOB_TIMEOUT_SECS = 0.01  # Very short timeout
             mock_release.return_value = None
 
-            await executor._execute_and_release(run_id, "worker-0", semaphore)
+            await executor._execute_and_release(_Candidate(run_id, None), "worker-0", semaphore)
 
         mock_load.assert_awaited_once_with(run_id)
         mock_finalize.assert_awaited_once_with(
@@ -724,7 +753,7 @@ class TestExecuteAndRelease:
         ):
             mock_settings.worker.BG_JOB_TIMEOUT_SECS = 60
             with pytest.raises(asyncio.CancelledError):
-                await executor._execute_and_release(run_id, "worker-0", semaphore)
+                await executor._execute_and_release(_Candidate(run_id, None), "worker-0", semaphore)
 
         assert calls == ["load", "finalize"]
         assert mock_finalize.await_args.kwargs["webhook_job"] == "job"
@@ -751,7 +780,7 @@ class TestExecuteAndRelease:
         ):
             mock_settings.worker.BG_JOB_TIMEOUT_SECS = 60
             with pytest.raises(asyncio.CancelledError):
-                await executor._execute_and_release(run_id, "worker-0", semaphore)
+                await executor._execute_and_release(_Candidate(run_id, None), "worker-0", semaphore)
 
         mock_finalize.assert_awaited_once_with(
             run_id,
@@ -794,7 +823,7 @@ class TestExecuteAndRelease:
         ):
             mock_settings.worker.BG_JOB_TIMEOUT_SECS = 60
             with pytest.raises(asyncio.CancelledError):
-                await executor._execute_and_release(run_id, "worker-0", semaphore)
+                await executor._execute_and_release(_Candidate(run_id, None), "worker-0", semaphore)
 
         mock_log_exception.assert_called_once_with(
             "Failed to persist explicit run cancellation",
@@ -816,7 +845,7 @@ class TestExecuteAndRelease:
         allow_finalize = asyncio.Event()
         inner_cancelled = False
 
-        async def long_running(rid: str, worker_name: str) -> None:
+        async def long_running(rid: str, worker_name: str, loaded: _LoadedRun) -> None:
             nonlocal inner_cancelled
             execution_started.set()
             try:
@@ -848,7 +877,7 @@ class TestExecuteAndRelease:
             patch(f"{MODULE}._load_webhook_job", new_callable=AsyncMock) as mock_load,
         ):
             mock_settings.worker.BG_JOB_TIMEOUT_SECS = 60
-            task = asyncio.create_task(executor._execute_and_release(run_id, "worker-0", semaphore))
+            task = asyncio.create_task(executor._execute_and_release(_Candidate(run_id, None), "worker-0", semaphore))
             await asyncio.wait_for(execution_started.wait(), timeout=1)
 
             task.cancel()
@@ -900,7 +929,6 @@ class TestExecuteWithLease:
         mock_loaded.trace = {}
 
         with (
-            patch(f"{MODULE}._acquire_and_load", new_callable=AsyncMock, return_value=mock_loaded),
             patch(f"{MODULE}._restore_trace_context"),
             patch(f"{MODULE}.execute_run", side_effect=long_running_job),
             patch(f"{MODULE}._heartbeat_loop", new_callable=AsyncMock),
@@ -910,7 +938,7 @@ class TestExecuteWithLease:
             # The CancelledError is caught internally by _execute_with_lease's
             # except block, so the task completes normally — but the inner
             # job_task must still have been cancelled.
-            task = asyncio.create_task(executor._execute_with_lease(run_id, "worker-0"))
+            task = asyncio.create_task(executor._execute_with_lease(run_id, "worker-0", mock_loaded))
             await asyncio.sleep(0.05)  # Let it start
             task.cancel()
             await task  # Completes normally (CancelledError is handled internally)
@@ -921,9 +949,31 @@ class TestExecuteWithLease:
 class TestDequeue:
     """Tests for WorkerExecutor._dequeue BLPOP handling."""
 
+    @pytest.fixture(autouse=True)
+    def _mock_poll(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.poll = AsyncMock(return_value=_Candidate("from-postgres", None))
+        monkeypatch.setattr(WorkerExecutor, "_poll_postgres", self.poll)
+
+    async def test_empty_polls_preserve_rotation_across_fallback(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(settings.worker, "WORKER_QUEUE_BY_GRAPH", True)
+        monkeypatch.setattr(settings.worker, "POSTGRES_POLL_INTERVAL_SECONDS", 0)
+        graphs = ["a", "b", "c"]
+        error = RedisConnectionError("offline")
+        self.poll.side_effect = [None, _Candidate("second", "a")]
+        executor = self._make_executor_with_blpop(
+            AsyncMock(side_effect=[(settings.worker.queue_key("b"), "first"), None, error, error])
+        )
+        with patch(f"{MODULE}.redis_manager.get_blocking_client", return_value=self._client):
+            assert await executor._dequeue(graphs) == ("first", "b")
+            assert graphs == ["c", "a", "b"]
+            assert await executor._dequeue(graphs) is None
+            assert await executor._dequeue(graphs) is None
+            assert graphs == ["c", "a", "b"]
+            assert await executor._dequeue(graphs) == ("second", "a")
+            assert graphs == ["b", "c", "a"]
+
     def _make_executor_with_blpop(self, blpop: AsyncMock) -> WorkerExecutor:
         executor = WorkerExecutor()
-        executor._poll_postgres = AsyncMock(return_value="from-postgres")  # type: ignore[method-assign]
         self._client = MagicMock()
         self._client.blpop = blpop
         return executor
@@ -936,8 +986,8 @@ class TestDequeue:
         with patch(f"{MODULE}.redis_manager.get_blocking_client", return_value=self._client):
             result = await executor._dequeue()
 
-        assert result == "run-123"
-        executor._poll_postgres.assert_not_awaited()
+        assert result == ("run-123", None)
+        self.poll.assert_not_awaited()
         blpop.assert_awaited_once()
         assert blpop.await_args.kwargs["timeout"] == settings.worker.BLPOP_TIMEOUT_SECONDS
 
@@ -950,7 +1000,7 @@ class TestDequeue:
             result = await executor._dequeue()
 
         assert result is None
-        executor._poll_postgres.assert_not_awaited()
+        self.poll.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_socket_timeout_falls_back_to_postgres(self) -> None:
@@ -966,8 +1016,8 @@ class TestDequeue:
         ):
             result = await executor._dequeue()
 
-        assert result == "from-postgres"
-        executor._poll_postgres.assert_awaited_once()
+        assert result == ("from-postgres", None)
+        self.poll.assert_awaited_once()
         mock_warning.assert_called_once()
 
     @pytest.mark.asyncio
@@ -984,8 +1034,8 @@ class TestDequeue:
         ):
             result = await executor._dequeue()
 
-        assert result == "from-postgres"
-        executor._poll_postgres.assert_awaited_once()
+        assert result == ("from-postgres", None)
+        self.poll.assert_awaited_once()
         mock_warning.assert_called_once()
 
 
@@ -1010,6 +1060,7 @@ class TestRequeueDrainedRuns:
         ):
             mock_redis.get_client.return_value = mock_client
             mock_settings.worker.WORKER_QUEUE_KEY = "aegra:jobs"
+            mock_settings.worker.WORKER_QUEUE_BY_GRAPH = False
 
             await _requeue_drained_runs(["run-1", "run-2"])
 
@@ -1042,6 +1093,7 @@ class TestRequeueDrainedRuns:
         ):
             mock_redis.get_client.return_value = mock_client
             mock_settings.worker.WORKER_QUEUE_KEY = "aegra:jobs"
+            mock_settings.worker.WORKER_QUEUE_BY_GRAPH = False
 
             await _requeue_drained_runs(["run-1"])
 
@@ -1081,7 +1133,7 @@ class TestStopRequeuesDrainedRuns:
         executor = WorkerExecutor()
         # Mapped at creation, deliberately absent from active_runs: a task
         # cancelled before it runs must still reach the requeue.
-        executor._job_tasks = {hung_task: "run-hung"}
+        executor._job_tasks = {hung_task: _Candidate("run-hung", None)}
 
         seen_in_flag_set: list[bool] = []
 
@@ -1117,7 +1169,10 @@ class TestStopRequeuesDrainedRuns:
         await asyncio.sleep(0)
 
         executor = WorkerExecutor()
-        executor._job_tasks = {hung_task: "run-hung", cancelled_task: "run-user-cancel"}
+        executor._job_tasks = {
+            hung_task: _Candidate("run-hung", None),
+            cancelled_task: _Candidate("run-user-cancel", None),
+        }
         explicit_run_cancellations.add("run-user-cancel")
 
         try:
@@ -1143,7 +1198,7 @@ class TestStopRequeuesDrainedRuns:
 
         quick_task = asyncio.create_task(_quick())
         executor = WorkerExecutor()
-        executor._job_tasks = {quick_task: "run-quick"}
+        executor._job_tasks = {quick_task: _Candidate("run-quick", None)}
 
         with (
             patch(f"{MODULE}._requeue_drained_runs", new_callable=AsyncMock) as mock_requeue,
@@ -1173,7 +1228,7 @@ class TestStopRequeuesDrainedRuns:
             events.append("requeue")
 
         executor = WorkerExecutor()
-        executor._job_tasks = {job_task: "run-hung"}
+        executor._job_tasks = {job_task: _Candidate("run-hung", None)}
         executor._worker_tasks = [loop_task]
 
         try:
@@ -1196,9 +1251,9 @@ class TestStopRequeuesDrainedRuns:
         executor = WorkerExecutor()
         executor._running = True
 
-        async def _dequeue_then_shutdown() -> str:
+        async def _dequeue_then_shutdown(graphs: list[str] | None) -> _Candidate:
             executor._running = False
-            return run_id
+            return _Candidate(run_id, None)
 
         executor._dequeue = _dequeue_then_shutdown  # type: ignore[method-assign]
 
@@ -1207,9 +1262,10 @@ class TestStopRequeuesDrainedRuns:
             patch(f"{MODULE}.settings") as mock_settings,
         ):
             mock_settings.worker.N_JOBS_PER_WORKER = 1
+            mock_settings.worker.WORKER_QUEUE_BY_GRAPH = False
             await executor._worker_loop("test-worker")
 
-        mock_push_back.assert_awaited_once_with(run_id)
+        mock_push_back.assert_awaited_once_with(_Candidate(run_id, None))
         assert not executor._job_tasks
 
 

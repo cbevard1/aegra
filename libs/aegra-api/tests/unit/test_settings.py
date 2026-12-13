@@ -1,5 +1,6 @@
 """Tests for environment-backed settings models."""
 
+from pathlib import Path
 from urllib.parse import quote_plus
 
 import pytest
@@ -11,6 +12,7 @@ from aegra_api.settings import (
     CronSettings,
     DatabaseSettings,
     RedisSettings,
+    Settings,
     ThreadTTLSettings,
     WorkerSettings,
 )
@@ -592,6 +594,7 @@ class TestWorkerSettingsLeaseValidation:
             "WORKER_COUNT",
             "N_JOBS_PER_WORKER",
             "WORKER_QUEUE_KEY",
+            "WORKER_QUEUE_BY_GRAPH",
             "WORKER_DRAIN_TIMEOUT",
             "BG_JOB_TIMEOUT_SECS",
             "BG_JOB_MAX_RETRIES",
@@ -604,6 +607,8 @@ class TestWorkerSettingsLeaseValidation:
     def test_defaults_pass_validation(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self._clear_worker_env(monkeypatch)
         ws = WorkerSettings(_env_file=None)
+        assert ws.WORKER_QUEUE_BY_GRAPH is False
+        assert ws.WORKER_QUEUE_KEY == "aegra:jobs"
         assert ws.LEASE_DURATION_SECONDS == 30
         assert ws.HEARTBEAT_INTERVAL_SECONDS == 10
 
@@ -712,3 +717,38 @@ class TestMaxSearchLimit:
         monkeypatch.setenv("MAX_SEARCH_LIMIT", "-1")
         with pytest.raises(ValidationError):
             AppSettings(_env_file=None)
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_graph_routing_requires_redis_even_without_workers(monkeypatch: pytest.MonkeyPatch, count: int) -> None:
+    monkeypatch.setenv("REDIS_BROKER_ENABLED", "false")
+    monkeypatch.setenv("WORKER_COUNT", str(count))
+    monkeypatch.setenv("WORKER_QUEUE_BY_GRAPH", "true")
+
+    with pytest.raises(ValueError, match="WORKER_QUEUE_BY_GRAPH=true requires REDIS_BROKER_ENABLED=true"):
+        Settings()
+
+
+def test_local_execution_polls_crons_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REDIS_BROKER_ENABLED", "false")
+    monkeypatch.setenv("WORKER_QUEUE_BY_GRAPH", "false")
+    monkeypatch.delenv("CRON_ENABLED", raising=False)
+
+    assert Settings().cron_enabled is True
+
+
+@pytest.mark.parametrize("template", [".env.example", "libs/aegra-cli/src/aegra_cli/templates/env.example.template"])
+def test_copied_template_explicitly_enables_polling_even_on_routed_workers(
+    monkeypatch: pytest.MonkeyPatch, template: str
+) -> None:
+    env = Path(__file__).resolve().parents[4] / template
+    monkeypatch.delenv("CRON_ENABLED", raising=False)
+    monkeypatch.setenv("REDIS_BROKER_ENABLED", "true")
+    monkeypatch.setenv("WORKER_QUEUE_BY_GRAPH", "true")
+    monkeypatch.setenv("WORKER_COUNT", "1")
+
+    settings = Settings()
+    settings.cron = CronSettings(_env_file=env)
+
+    assert settings.cron_enabled is True
+    assert "WORKER_QUEUE_BY_GRAPH=false" in env.read_text().splitlines()
