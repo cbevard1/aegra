@@ -100,6 +100,7 @@ class LeaseReaper:
 
         Returns (crashed_run_ids, stuck_pending_run_ids) separately so retry
         budget is only charged to crashed runs, not stuck pending ones.
+        Also fails any malformed runs found in either category.
         """
         now = datetime.now(UTC)
         expired = and_(RunORM.status == "running", RunORM.lease_expires_at < now)

@@ -205,6 +205,8 @@ async def test_stale_owner_interruption_reconciles_run_thread_and_lease(
 @pytest.mark.e2e
 @pytest.mark.prod_only
 async def test_stale_owner_interruption_closes_existing_stream() -> None:
+    # Expire the lease only right before the cancel: an expired lease seeded up front can be
+    # recovered by the background reaper while the stream starts, and the cancel then misses.
     live = datetime.now(UTC) + timedelta(minutes=1)
     async with _seed_run(
         run_status="running",

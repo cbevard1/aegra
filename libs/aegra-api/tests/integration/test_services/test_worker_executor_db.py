@@ -27,7 +27,7 @@ async def test_fallback_recovery_and_shutdown_skip_older_foreign_run(
     monkeypatch.setattr(settings.worker, "STUCK_PENDING_THRESHOLD_SECONDS", 0)
     now = datetime.now(UTC)
     async with db_maker() as session:
-        # The reaper scans all malformed runs, even ones outside the test's graph registry.
+        # Shadow tables keep the reaper from touching real rows in a developer's database.
         await session.execute(text("CREATE TEMP TABLE runs (LIKE public.runs INCLUDING ALL) ON COMMIT DROP"))
         await session.execute(text("CREATE TEMP TABLE thread (LIKE public.thread INCLUDING ALL) ON COMMIT DROP"))
         for run_id, graph, age in [("foreign", "other", 3), ("bad", 123, 2), ("local", "123", 1)]:
