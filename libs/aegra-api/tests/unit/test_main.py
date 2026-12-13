@@ -314,6 +314,35 @@ def lifespan_events(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("routing", "workers", "automatic"), [(False, 0, True), (False, 1, True), (True, 0, True), (True, 1, False)]
+)
+@pytest.mark.parametrize("enabled", [None, True, False])
+async def test_scheduler_respects_graph_routing_and_explicit_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+    lifespan_events: list[str],
+    caplog: pytest.LogCaptureFixture,
+    *,
+    routing: bool,
+    workers: int,
+    enabled: bool | None,
+    automatic: bool,
+) -> None:
+    caplog.set_level("INFO")
+    expected = automatic if enabled is None else enabled
+    monkeypatch.setattr(main_module.settings.worker, "WORKER_QUEUE_BY_GRAPH", routing)
+    monkeypatch.setattr(main_module.settings.worker, "WORKER_COUNT", workers)
+    monkeypatch.setattr(main_module.settings.cron, "CRON_ENABLED", enabled)
+
+    async with main_module.lifespan(MagicMock()):
+        assert ("cron.start" in lifespan_events) is expected
+
+    assert ("cron.stop" in lifespan_events) is expected
+    assert ("WORKER_QUEUE_BY_GRAPH" in caplog.text) is (enabled is None and not expected)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_closes_db_manager_when_graph_load_fails(
     monkeypatch: pytest.MonkeyPatch, lifespan_events: list[str]
 ) -> None:

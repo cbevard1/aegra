@@ -27,12 +27,15 @@ def _make_session_maker(session: AsyncMock) -> MagicMock:
     return maker
 
 
+_LEASE = ("worker", datetime(2025, 1, 1, tzinfo=UTC))
+
+
 class TestFindRecoverable:
     @pytest.mark.asyncio
     async def test_returns_crashed_and_stuck_separately(self) -> None:
         session = AsyncMock()
         crashed_result = MagicMock()
-        crashed_result.fetchall.return_value = [("run-1",)]
+        crashed_result.fetchall.return_value = [("run-1", *_LEASE)]
         stuck_result = MagicMock()
         stuck_result.fetchall.return_value = [("run-2",)]
         session.execute = AsyncMock(side_effect=[crashed_result, stuck_result])
@@ -41,7 +44,7 @@ class TestFindRecoverable:
         with patch("aegra_api.services.lease_reaper._get_session_maker", return_value=maker):
             crashed, stuck = await LeaseReaper._find_recoverable()
 
-        assert crashed == ["run-1"]
+        assert crashed == {"run-1": _LEASE}
         assert stuck == ["run-2"]
 
     @pytest.mark.asyncio
@@ -55,7 +58,7 @@ class TestFindRecoverable:
         with patch("aegra_api.services.lease_reaper._get_session_maker", return_value=maker):
             crashed, stuck = await LeaseReaper._find_recoverable()
 
-        assert crashed == []
+        assert crashed == {}
         assert stuck == []
 
 
@@ -65,8 +68,8 @@ class TestRecoverCrashedRuns:
         session = AsyncMock()
         locked = MagicMock()
         locked.fetchall.return_value = [
-            ("run-1", "thread-1", "user-1", {"_retry_count": 0}, "assistant-1", None),
-            ("run-2", "thread-2", "user-2", {"_retry_count": 1}, "assistant-1", None),
+            ("run-1", "thread-1", "user-1", {"_retry_count": 0}, "assistant-1", None, *_LEASE),
+            ("run-2", "thread-2", "user-2", {"_retry_count": 1}, "assistant-1", None, *_LEASE),
         ]
         updated_run_1 = MagicMock()
         updated_run_1.scalar_one_or_none.return_value = "run-1"
@@ -85,7 +88,8 @@ class TestRecoverCrashedRuns:
             ) as mock_set_thread,
         ):
             mock_settings.worker.BG_JOB_MAX_RETRIES = 1
-            retryable, exhausted = await LeaseReaper._recover_crashed_runs(["run-1", "run-2"])
+            mock_settings.worker.WORKER_QUEUE_BY_GRAPH = False
+            retryable, exhausted = await LeaseReaper._recover_crashed_runs({"run-1": _LEASE, "run-2": _LEASE})
 
         assert retryable == ["run-1"]
         assert exhausted == ["run-2"]
@@ -105,7 +109,7 @@ class TestRecoverCrashedRuns:
         maker = _make_session_maker(session)
 
         with patch("aegra_api.services.lease_reaper._get_session_maker", return_value=maker):
-            retryable, exhausted = await LeaseReaper._recover_crashed_runs(["run-1"])
+            retryable, exhausted = await LeaseReaper._recover_crashed_runs({"run-1": _LEASE})
 
         assert retryable == []
         assert exhausted == []
@@ -116,7 +120,7 @@ class TestRecoverCrashedRuns:
         session = AsyncMock()
         locked = MagicMock()
         locked.fetchall.return_value = [
-            ("run-1", "thread-1", "user-1", {"_retry_count": 1}, "assistant-1", None),
+            ("run-1", "thread-1", "user-1", {"_retry_count": 1}, "assistant-1", None, *_LEASE),
         ]
         unchanged = MagicMock()
         unchanged.scalar_one_or_none.return_value = None
@@ -133,7 +137,8 @@ class TestRecoverCrashedRuns:
             ) as mock_set_thread,
         ):
             mock_settings.worker.BG_JOB_MAX_RETRIES = 1
-            retryable, exhausted = await LeaseReaper._recover_crashed_runs(["run-1"])
+            mock_settings.worker.WORKER_QUEUE_BY_GRAPH = False
+            retryable, exhausted = await LeaseReaper._recover_crashed_runs({"run-1": _LEASE})
 
         assert retryable == []
         assert exhausted == []
@@ -508,7 +513,7 @@ class TestRecoverCrashedRunsWebhook:
     async def _recover(rows: list[tuple[Any, ...]]) -> MagicMock:
         session = AsyncMock()
         locked = MagicMock()
-        locked.fetchall.return_value = rows
+        locked.fetchall.return_value = [(*row, *_LEASE) for row in rows]
         updated = [MagicMock(**{"scalar_one_or_none.return_value": row[0]}) for row in rows]
         session.execute = AsyncMock(side_effect=[locked, *updated])
         session.commit = AsyncMock()
@@ -520,7 +525,8 @@ class TestRecoverCrashedRunsWebhook:
             patch("aegra_api.services.lease_reaper.report_run") as mock_report,
         ):
             mock_settings.worker.BG_JOB_MAX_RETRIES = 1
-            await LeaseReaper._recover_crashed_runs([row[0] for row in rows])
+            mock_settings.worker.WORKER_QUEUE_BY_GRAPH = False
+            await LeaseReaper._recover_crashed_runs({row[0]: _LEASE for row in rows})
         return mock_report
 
     async def test_exhausted_run_reports_an_error(self) -> None:
@@ -562,3 +568,57 @@ class TestRecoverCrashedRunsWebhook:
         mock_report = await self._recover([("run-1", "thread-1", "user-1", params, "assistant-1", _CREATED_AT)])
 
         mock_report.assert_not_called()
+
+
+async def test_sweep_does_not_revoke_a_different_expired_claim(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("aegra_api.services.lease_reaper.settings.worker.WORKER_QUEUE_BY_GRAPH", True)
+    # The replacement can itself expire while a slow sweep is between the scan and row lock.
+    expired = datetime(2025, 1, 1, tzinfo=UTC)
+    session = AsyncMock()
+    crashed = MagicMock()
+    crashed.fetchall.return_value = [("run-1", "old-worker", expired)]
+    stuck = MagicMock()
+    stuck.fetchall.return_value = []
+    locked = MagicMock()
+    locked.fetchall.return_value = [("run-1", "thread-1", "user-1", None, "assistant-1", None, "new-worker", expired)]
+    session.execute.side_effect = [crashed, stuck, locked]
+    monkeypatch.setattr("aegra_api.services.lease_reaper._get_session_maker", lambda: _make_session_maker(session))
+    await LeaseReaper()._reap()
+    assert not any(call.args[0].is_update for call in session.execute.await_args_list)
+
+
+async def test_graph_sweep_repairs_each_affected_queue_in_one_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    backlog = [str(i) for i in range(10000)]
+    routes = [(run_id, "analysis") for run_id in backlog] + [("c", "chat"), ("d", "chat")]
+    session = AsyncMock()
+    crashed, stuck = MagicMock(), MagicMock()
+    crashed.fetchall.return_value = []
+    stuck.fetchall.return_value = [(run_id,) for run_id, _ in routes]
+    session.execute.side_effect = [crashed, stuck, routes]
+    redis = AsyncMock()
+    redis.execute_command.side_effect = [["0"], ["d"]]
+    monkeypatch.setattr("aegra_api.services.lease_reaper._get_session_maker", lambda: _make_session_maker(session))
+    monkeypatch.setattr("aegra_api.services.worker_routing._get_session_maker", lambda: _make_session_maker(session))
+    monkeypatch.setattr("aegra_api.services.lease_reaper.redis_manager.get_client", lambda: redis)
+    for module in ("lease_reaper", "worker_routing"):
+        monkeypatch.setattr(f"aegra_api.services.{module}.settings.worker.WORKER_QUEUE_BY_GRAPH", True)
+        monkeypatch.setattr(f"aegra_api.services.{module}.settings.worker.WORKER_QUEUE_KEY", "jobs")
+
+    await LeaseReaper()._reap()
+
+    assert [call.args[3:] for call in redis.execute_command.await_args_list] == [
+        ("jobs:analysis", *backlog),
+        ("jobs:chat", "c", "d"),
+    ]
+
+
+async def test_single_queue_still_retries_a_row_that_is_expired_at_lock_time() -> None:
+    session = AsyncMock()
+    locked, updated = MagicMock(), MagicMock()
+    locked.fetchall.return_value = [("run", "thread", "user", {}, "assistant", None, *_LEASE)]
+    updated.scalar_one_or_none.return_value = "run"
+    session.execute.side_effect = [locked, updated]
+    with patch("aegra_api.services.lease_reaper._get_session_maker", return_value=_make_session_maker(session)):
+        retryable, exhausted = await LeaseReaper._recover_crashed_runs({"run": ("old", _LEASE[1])})
+    assert retryable == ["run"]
+    assert exhausted == []

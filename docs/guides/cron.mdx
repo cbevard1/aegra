@@ -3,14 +3,14 @@ title: "Cron / scheduled jobs"
 description: "Trigger agent runs automatically on a schedule using cron expressions."
 ---
 
-Aegra supports scheduled runs via a background cron scheduler. Cron jobs are stored in PostgreSQL and fired by a polling loop that runs inside every server instance.
+Aegra supports scheduled runs via a background cron scheduler. Cron jobs are stored in PostgreSQL and fired by a polling loop on each instance that has scheduling enabled.
 
 ## Prerequisites
 
-Enable the scheduler (it is on by default):
+With `CRON_ENABLED` unset, polling defaults to on except on instances with `WORKER_QUEUE_BY_GRAPH=true` and `WORKER_COUNT > 0`. An explicit value always wins. Check `flags.crons` on each instance's `GET /info` response.
 
 ```bash
-CRON_ENABLED=true                  # default: true
+CRON_ENABLED=true                  # force polling on
 CRON_POLL_INTERVAL_SECONDS=60      # default: 60
 CRON_CLAIM_DURATION_SECONDS=300    # default: 300 (5 min lease)
 CRON_MAX_PER_USER=100              # default: 100, 0 disables
@@ -18,6 +18,8 @@ CRON_ALLOW_SECONDS_SCHEDULE=false  # default: false
 ```
 
 See the [environment variables reference](/reference/environment-variables#cron-scheduler) for all options.
+
+For [graph worker pools](/guides/worker-architecture#route-runs-by-graph), keep polling enabled on at least one instance that loads every graph. Both environment templates set `CRON_ENABLED=true`. Remove it or set it to `false` on partial workers to avoid missed schedules. Send cron creation requests to the full API because creating an enabled schedule triggers an immediate run even when polling is off.
 
 <Warning>
 **Delivery semantics: at-least-once.** When the scheduler claims a cron, the claim is held for `CRON_CLAIM_DURATION_SECONDS`. If a worker crashes between claiming and committing the run advance, another tick re-fires the cron once the claim expires. Make agent runs idempotent if duplicate firings are unacceptable.

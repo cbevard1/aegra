@@ -12,15 +12,19 @@ from aegra_api.settings import settings
 from tests.fixtures.clients import create_test_app, make_client
 
 
-def test_info_reports_cron_flag_from_runtime_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """GET /info should expose the current CRON_ENABLED runtime flag."""
-    monkeypatch.setattr(settings.cron, "CRON_ENABLED", False)
+@pytest.mark.parametrize("override", [None, True, False])
+def test_info_reports_effective_cron_flag_on_routed_workers(
+    monkeypatch: pytest.MonkeyPatch, *, override: bool | None
+) -> None:
+    monkeypatch.setattr(settings.worker, "WORKER_QUEUE_BY_GRAPH", True)
+    monkeypatch.setattr(settings.worker, "WORKER_COUNT", 1)
+    monkeypatch.setattr(settings.cron, "CRON_ENABLED", override)
 
     client = make_client(create_test_app())
     response = client.get("/info")
 
     assert response.status_code == 200
-    assert response.json()["flags"] == {"assistants": True, "crons": False}
+    assert response.json()["flags"] == {"assistants": True, "crons": settings.cron_enabled}
 
 
 @pytest.fixture
