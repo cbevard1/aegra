@@ -1441,7 +1441,7 @@ class TestThreadValuesInResponses:
             async def scalars(self, stmt: Any = None) -> DummyScalarResult:
                 return DummyScalarResult([thread])
 
-            async def execute(self, stmt: Any, *args: Any, **kwargs: Any) -> Mock:
+            async def execute(self, stmt: Update, *args: Any, **kwargs: Any) -> Mock:
                 apply_thread_metadata_merge(stmt, thread)
                 return Mock(scalar_one_or_none=Mock(return_value=thread.thread_id))
 

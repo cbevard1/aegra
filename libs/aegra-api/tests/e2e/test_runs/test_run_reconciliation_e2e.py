@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy import delete, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from aegra_api.core.active_runs import RunAttempt
 from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
@@ -270,7 +271,7 @@ async def test_worker_timeout_cannot_overwrite_reconciled_interruption() -> None
         semaphore = asyncio.Semaphore(1)
         await semaphore.acquire()
 
-        async def slow_execution(_run_id: str, _worker_name: str) -> None:
+        async def slow_execution(_attempt: RunAttempt) -> None:
             await asyncio.sleep(60)
 
         try:
@@ -281,7 +282,7 @@ async def test_worker_timeout_cannot_overwrite_reconciled_interruption() -> None
                 patch("aegra_api.services.run_status._get_session_maker", return_value=maker),
             ):
                 mock_settings.worker.BG_JOB_TIMEOUT_SECS = 0.01
-                await executor._execute_and_release(run_id, "delayed-worker", semaphore)
+                await executor._execute_and_release(RunAttempt(run_id, "delayed-worker"), semaphore)
         finally:
             await engine.dispose()
 

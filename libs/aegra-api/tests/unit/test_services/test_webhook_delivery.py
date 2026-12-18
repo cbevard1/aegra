@@ -12,6 +12,7 @@ import httpx
 import pytest
 from langchain_core.messages import AIMessage
 
+from aegra_api.core.active_runs import RunAttempt
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.models.auth import User
 from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, RunJob
@@ -688,6 +689,36 @@ class TestReportRun:
         mock_notify.assert_not_called()
         assert kept == {"run-1": outcome}
 
+    def test_interrupt_of_a_local_worker_attempt_is_kept_for_that_attempt(
+        self, kept_reports: tuple[set[str], dict[str, RunOutcome]]
+    ) -> None:
+        # Workers register under their claim; an API interrupt knows the claim it displaced, not the attempt.
+        executing, kept = kept_reports
+        attempt = RunAttempt("run-1", "worker")
+        executing.add(attempt.claim_id)
+        outcome = RunOutcome(status="interrupted")
+
+        with patch.object(webhook_delivery, "notify_run_finished") as mock_notify:
+            report_run(_job(), outcome, run_id="run-1", claim_id=attempt.claim_id)
+
+        mock_notify.assert_not_called()
+        assert kept == {attempt.claim_id: outcome}
+
+    def test_interrupt_of_another_attempt_is_not_kept_for_the_local_one(
+        self, kept_reports: tuple[set[str], dict[str, RunOutcome]]
+    ) -> None:
+        executing, kept = kept_reports
+        local = RunAttempt("run-1", "worker")
+        executing.add(local.claim_id)
+        job = _job()
+        outcome = RunOutcome(status="interrupted")
+
+        with patch.object(webhook_delivery, "notify_run_finished") as mock_notify:
+            report_run(job, outcome, run_id="run-1", claim_id="claim-from-another-process")
+
+        mock_notify.assert_called_once_with(job, outcome)
+        assert kept == {}
+
     def test_run_without_a_webhook_job_reports_nothing(
         self, kept_reports: tuple[set[str], dict[str, RunOutcome]]
     ) -> None:
@@ -698,6 +729,24 @@ class TestReportRun:
 
 
 class TestFinishExecuting:
+    def test_late_attempt_cannot_consume_a_replacements_webhook(
+        self, kept_reports: tuple[set[str], dict[str, RunOutcome]]
+    ) -> None:
+        executing, kept = kept_reports
+        first, second = RunAttempt("run-1", "worker"), RunAttempt("run-1", "worker")
+        executing.update([first.claim_id, second.claim_id])
+        job = _job()
+        with patch.object(webhook_delivery, "notify_run_finished") as notify:
+            report_run(job, RunOutcome(status="success"), run_id="run-1", claim_id=second.claim_id)
+            finish_executing(job, values={"step": "stale"}, run_started_at=None, attempt=first)
+            notify.assert_not_called()
+            finish_executing(job, values={"step": "winner"}, run_started_at=_STARTED_AT, attempt=second)
+        notify.assert_called_once()
+        _, outcome = notify.call_args.args
+        assert outcome.values == {"step": "winner"}
+        assert outcome.run_started_at == _STARTED_AT
+        assert not kept and not executing
+
     def test_sends_the_kept_report_with_the_streamed_values_and_start_time(
         self, kept_reports: tuple[set[str], dict[str, RunOutcome]]
     ) -> None:
