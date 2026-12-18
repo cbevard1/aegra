@@ -1,5 +1,6 @@
 """Unit tests for run_status service."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -10,6 +11,7 @@ import pytest
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import DBAPIError
 
+from aegra_api.core.active_runs import RunAttempt
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.models.auth import User
 from aegra_api.models.run_job import RunBehavior, RunIdentity, RunJob
@@ -42,6 +44,11 @@ def _make_mock_session_maker(session: AsyncMock) -> MagicMock:
     ctx.__aexit__ = AsyncMock(return_value=False)
     maker = MagicMock(return_value=ctx)
     return maker
+
+
+def _won_row(claim_id: str | None = "claim-1") -> MagicMock:
+    """The row a winning terminal UPDATE returns, with the claim it displaced."""
+    return MagicMock(run_id="run-1", claimed_by=claim_id)
 
 
 class TestStartRun:
@@ -79,11 +86,47 @@ class TestStartRun:
 
 
 class TestFinalizeRun:
+    async def test_heartbeat_observing_own_terminal_commit_does_not_suppress_report(self) -> None:
+        session = _session_whose_update(wins=True, events=[])
+        attempt = RunAttempt("run-1", "worker")
+        committing = asyncio.Event()
+        acknowledged = asyncio.Event()
+
+        async def commit() -> None:
+            committing.set()
+            await acknowledged.wait()
+
+        async def finish() -> None:
+            assert await finalize_run(
+                "run-1",
+                "thread-1",
+                user_id="user-1",
+                status="success",
+                thread_status="idle",
+                webhook_job=None,
+                attempt=attempt,
+            )
+
+        session.commit.side_effect = commit
+        with (
+            patch("aegra_api.services.run_status._get_session_maker", return_value=_make_mock_session_maker(session)),
+            patch("aegra_api.services.run_status.report_run") as report,
+        ):
+            attempt.job_task = asyncio.create_task(finish())
+            await asyncio.wait_for(committing.wait(), timeout=1)
+            # PostgreSQL has released the row lock, but the commit reply is still in flight.
+            attempt.lose_claim()
+            acknowledged.set()
+            await attempt.job_task
+
+        report.assert_called_once()
+        assert report.call_args.args[1].status == "success"
+
     @pytest.mark.asyncio
     async def test_finalizes_only_an_active_run(self) -> None:
         session = _make_mock_session()
         result = MagicMock()
-        result.scalar_one_or_none.return_value = "run-1"
+        result.one_or_none.return_value = _won_row()
         session.execute = AsyncMock(return_value=result)
 
         with (
@@ -105,7 +148,9 @@ class TestFinalizeRun:
         assert finalized is True
         statement = session.execute.await_args.args[0]
         compiled = statement.compile()
-        assert "runs.user_id" in str(compiled)
+        locking_read, update = str(compiled).split("FOR UPDATE")
+        assert "runs.user_id" in locking_read
+        assert "runs.user_id" in update
         assert "user-1" in compiled.params.values()
         mock_set_thread.assert_awaited_once_with(session, ["thread-1"], "idle", user_id="user-1")
         session.commit.assert_awaited_once()
@@ -114,7 +159,7 @@ class TestFinalizeRun:
     async def test_serializes_output_and_records_error_when_provided(self) -> None:
         session = _make_mock_session()
         result = MagicMock()
-        result.scalar_one_or_none.return_value = "run-1"
+        result.one_or_none.return_value = _won_row()
         session.execute = AsyncMock(return_value=result)
 
         with (
@@ -145,7 +190,7 @@ class TestFinalizeRun:
     async def test_omits_output_serialization_when_not_provided(self) -> None:
         session = _make_mock_session()
         result = MagicMock()
-        result.scalar_one_or_none.return_value = "run-1"
+        result.one_or_none.return_value = _won_row()
         session.execute = AsyncMock(return_value=result)
 
         with (
@@ -168,10 +213,12 @@ class TestFinalizeRun:
         mock_ser.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_skips_run_that_is_already_terminal(self) -> None:
+    @pytest.mark.parametrize("reassigned", [False, True])
+    async def test_skips_terminal_or_reassigned_run(self, reassigned: bool) -> None:
+        attempt = RunAttempt("run-1", "worker") if reassigned else None
         session = _make_mock_session()
         result = MagicMock()
-        result.scalar_one_or_none.return_value = None
+        result.one_or_none.return_value = None
         session.execute = AsyncMock(return_value=result)
 
         with (
@@ -188,9 +235,12 @@ class TestFinalizeRun:
                 status="success",
                 thread_status="idle",
                 webhook_job=None,
+                thread_values=ThreadValues(values={"stale": True}, interrupts={}, checkpoint_id="cp-2"),
+                attempt=attempt,
             )
 
         assert finalized is False
+        session.begin_nested.assert_not_called()
         mock_set_thread.assert_not_awaited()
         session.commit.assert_not_awaited()
         session.rollback.assert_awaited_once()
@@ -200,7 +250,7 @@ def _session_whose_update(*, wins: bool, events: list[str]) -> AsyncMock:
     """A session whose conditional UPDATE matches the run when *wins*, recording each commit in *events*."""
     session = _make_mock_session()
     result = MagicMock()
-    result.scalar_one_or_none.return_value = "run-1" if wins else None
+    result.one_or_none.return_value = _won_row() if wins else None
     session.execute = AsyncMock(return_value=result)
     session.commit = AsyncMock(side_effect=lambda: events.append("commit"))
     return session
@@ -247,7 +297,7 @@ class TestFinalizeRunReport:
         assert events == ["commit", "report"]
         reported_job, outcome = mock_report.call_args.args
         assert reported_job is job
-        assert mock_report.call_args.kwargs == {"run_id": "run-1"}
+        assert mock_report.call_args.kwargs == {"run_id": "run-1", "claim_id": "claim-1"}
         assert outcome.status == kwargs["status"]
         assert outcome.error == expected_error
         assert outcome.values is None
@@ -328,7 +378,7 @@ class TestFinalizeRunThreadValues:
     def _session(*, cache_write_fails: bool) -> AsyncMock:
         session = _make_mock_session()
         won = MagicMock()
-        won.scalar_one_or_none.return_value = "run-1"
+        won.one_or_none.return_value = _won_row()
         cache_error = DBAPIError("UPDATE", {}, Exception("invalid json"))
         session.execute = AsyncMock(side_effect=[won, cache_error if cache_write_fails else MagicMock()])
         session.begin_nested = MagicMock(side_effect=lambda: _savepoint())
@@ -437,7 +487,7 @@ class TestInterruptUnownedRun:
     async def test_reconciles_run_and_thread_in_one_transaction(self) -> None:
         session = _make_mock_session()
         result = MagicMock()
-        result.scalar_one_or_none.return_value = "run-1"
+        result.one_or_none.return_value = _won_row()
         session.execute = AsyncMock(return_value=result)
 
         with patch(
@@ -461,7 +511,7 @@ class TestInterruptUnownedRun:
     async def test_does_not_commit_when_live_owner_wins_race(self) -> None:
         session = _make_mock_session()
         result = MagicMock()
-        result.scalar_one_or_none.return_value = None
+        result.one_or_none.return_value = None
         session.execute = AsyncMock(return_value=result)
 
         with patch(
@@ -491,7 +541,7 @@ class TestInterruptUnownedRun:
         assert events == ["commit", "report"]
         reported_job, outcome = mock_report.call_args.args
         assert reported_job is job
-        assert mock_report.call_args.kwargs == {"run_id": "run-1"}
+        assert mock_report.call_args.kwargs == {"run_id": "run-1", "claim_id": "claim-1"}
         assert outcome.status == "interrupted"
         assert outcome.error is None
 
