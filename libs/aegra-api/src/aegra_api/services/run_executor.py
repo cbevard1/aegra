@@ -68,11 +68,13 @@ async def execute_run(job: RunJob) -> None:
         final_output = await _stream_graph(job, result)
 
         if final_output.has_interrupt:
+            # A human-input pause is a completed run on a paused thread, as on LangGraph Platform;
+            # run status "interrupted" is reserved for cancellation.
             finalized = await finalize_run(
                 run_id,
                 thread_id,
                 user_id=user_id,
-                status="interrupted",
+                status="success",
                 thread_status="interrupted",
                 output=final_output.data,
                 webhook_job=job,
@@ -152,8 +154,9 @@ async def execute_run(job: RunJob) -> None:
             await _best_effort_signal(streaming_service.signal_run_error, run_id, safe_message, type(exc).__name__)
     else:
         if finalized:
-            status = "interrupted" if final_output.has_interrupt else "success"
-            await _best_effort_signal(_signal_end_event, run_id, status)
+            # The stream's end status keeps the pause visible: Agent Protocol v2 maps it to lifecycle "interrupted".
+            end_status = "interrupted" if final_output.has_interrupt else "success"
+            await _best_effort_signal(_signal_end_event, run_id, end_status)
     finally:
         _lease_loss_cancellations.discard(run_id)
         _shutdown_cancellations.discard(run_id)

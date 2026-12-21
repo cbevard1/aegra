@@ -1,8 +1,15 @@
 import asyncio
+from typing import Any
 
 import pytest
 
-from tests.e2e._utils import check_and_skip_if_geo_blocked, elog, get_e2e_client
+from tests.e2e._utils import (
+    TERMINAL_RUN_STATES,
+    await_terminal_run,
+    check_and_skip_if_geo_blocked,
+    elog,
+    get_e2e_client,
+)
 
 
 # Helper to wait for run completion and check for geo-blocks
@@ -22,10 +29,28 @@ async def wait_for_run_settle(client, thread_id, run_id, max_wait=20):
             check_and_skip_if_geo_blocked(run)
             return run
 
-        if status in ("interrupted", "success"):
+        if status in TERMINAL_RUN_STATES:
             return run
 
     return await client.runs.get(thread_id, run_id)
+
+
+async def assert_paused_for_input(client: Any, thread_id: str, run: dict[str, Any]) -> None:
+    """A human-input pause finishes the run as success and leaves the thread interrupted."""
+    assert run["status"] == "success", f"Expected success, got {run['status']}"
+    thread = await client.threads.get(thread_id)
+    assert thread["status"] == "interrupted", f"Expected interrupted thread, got {thread['status']}"
+
+
+async def wait_for_interrupt(client: Any, thread_id: str, run_id: str) -> dict[str, Any] | None:
+    """Settle the run and return it once the thread pauses; None when the model never called a tool."""
+    run = await wait_for_run_settle(client, thread_id, run_id, max_wait=30)
+    thread = await client.threads.get(thread_id)
+    if run["status"] == "error" or (run["status"] == "success" and thread["status"] != "interrupted"):
+        elog("Run completed without interrupt", run)
+        return None
+    await assert_paused_for_input(client, thread_id, run)
+    return run
 
 
 @pytest.mark.e2e
@@ -76,28 +101,9 @@ async def test_human_in_loop_interrupt_resume_e2e():
     elog("Runs.create (tool trigger)", run)
     run_id = run["run_id"]
 
-    # Wait for interrupt
-    import asyncio
-
-    max_wait = 30
-    wait_interval = 0.5
-    waited = 0
-
-    while waited < max_wait:
-        await asyncio.sleep(wait_interval)
-        waited += wait_interval
-
-        interrupted_run = await client.runs.get(thread_id, run_id)
-        if interrupted_run["status"] == "interrupted":
-            break
-        elif interrupted_run["status"] in ("success", "error"):
-            # Check for block
-            if interrupted_run["status"] == "error":
-                check_and_skip_if_geo_blocked(interrupted_run)
-            elog("Run completed without interrupt", interrupted_run)
-            return
-
-    assert interrupted_run["status"] == "interrupted", f"Expected interrupted, got {interrupted_run['status']}"
+    interrupted_run = await wait_for_interrupt(client, thread_id, run_id)
+    if interrupted_run is None:
+        return
     elog("✅ Interrupt detected", {"run_id": run_id})
 
     # Verify thread history has interrupt
@@ -141,7 +147,7 @@ async def test_human_in_loop_interrupt_resume_e2e():
         check_and_skip_if_geo_blocked(completed_run)
 
     # Verify final state (completed or interrupted again for more tools)
-    assert completed_run["status"] in ("success", "interrupted")
+    assert completed_run["status"] == "success"
     elog("✅ Resume executed", {"final_status": completed_run["status"]})
 
     # Verify tool execution in message history
@@ -195,28 +201,9 @@ async def test_human_in_loop_text_response_e2e():
     elog("Runs.create (tool trigger)", run)
     run_id = run["run_id"]
 
-    # Wait for interrupt
-    import asyncio
-
-    max_wait = 30
-    wait_interval = 0.5
-    waited = 0
-
-    while waited < max_wait:
-        await asyncio.sleep(wait_interval)
-        waited += wait_interval
-
-        interrupted_run = await client.runs.get(thread_id, run_id)
-        if interrupted_run["status"] == "interrupted":
-            break
-        elif interrupted_run["status"] in ("success", "error"):
-            # Check for block
-            if interrupted_run["status"] == "error":
-                check_and_skip_if_geo_blocked(interrupted_run)
-            elog("Run completed without interrupt", interrupted_run)
-            return
-
-    assert interrupted_run["status"] == "interrupted", f"Expected interrupted, got {interrupted_run['status']}"
+    interrupted_run = await wait_for_interrupt(client, thread_id, run_id)
+    if interrupted_run is None:
+        return
     elog("✅ Interrupt detected", {"run_id": run_id})
 
     # Verify thread history has interrupt
@@ -337,28 +324,9 @@ async def test_human_in_loop_ignore_tool_call_e2e():
     elog("Runs.create (tool trigger)", run)
     run_id = run["run_id"]
 
-    # Wait for interrupt
-    import asyncio
-
-    max_wait = 30
-    wait_interval = 0.5
-    waited = 0
-
-    while waited < max_wait:
-        await asyncio.sleep(wait_interval)
-        waited += wait_interval
-
-        interrupted_run = await client.runs.get(thread_id, run_id)
-        if interrupted_run["status"] == "interrupted":
-            break
-        elif interrupted_run["status"] in ("success", "error"):
-            # Check for block
-            if interrupted_run["status"] == "error":
-                check_and_skip_if_geo_blocked(interrupted_run)
-            elog("Run completed without interrupt", interrupted_run)
-            return
-
-    assert interrupted_run["status"] == "interrupted", f"Expected interrupted, got {interrupted_run['status']}"
+    interrupted_run = await wait_for_interrupt(client, thread_id, run_id)
+    if interrupted_run is None:
+        return
     elog("✅ Interrupt detected", {"run_id": run_id})
 
     # Verify thread history has interrupt
@@ -457,7 +425,7 @@ async def test_human_in_loop_edit_tool_args_e2e():
 
     interrupted_run = await wait_for_run_settle(client, thread_id, run_id)
 
-    assert interrupted_run["status"] == "interrupted", f"Expected interrupted, got {interrupted_run['status']}"
+    await assert_paused_for_input(client, thread_id, interrupted_run)
     elog("✅ Interrupt detected", {"run_id": run_id})
 
     # Edit the tool arguments
@@ -488,7 +456,7 @@ async def test_human_in_loop_edit_tool_args_e2e():
         check_and_skip_if_geo_blocked(completed_run)
 
     # Verify final state is completed
-    assert completed_run["status"] in ("success", "interrupted")
+    assert completed_run["status"] == "success"
     elog("✅ Edit and execution completed", {"final_status": completed_run["status"]})
 
     # Wait for state to be consistent after run completion
@@ -608,27 +576,9 @@ async def test_human_in_loop_mark_as_resolved_e2e():
     elog("Runs.create (tool trigger)", run)
     run_id = run["run_id"]
 
-    # Wait for interrupt
-    import asyncio
-
-    max_wait = 30
-    wait_interval = 0.5
-    waited = 0
-
-    while waited < max_wait:
-        await asyncio.sleep(wait_interval)
-        waited += wait_interval
-
-        interrupted_run = await client.runs.get(thread_id, run_id)
-        if interrupted_run["status"] == "interrupted":
-            break
-        elif interrupted_run["status"] in ("success", "error"):
-            # Check for block
-            check_and_skip_if_geo_blocked(interrupted_run)
-            elog("Run completed without interrupt", interrupted_run)
-            return
-
-    assert interrupted_run["status"] == "interrupted", f"Expected interrupted, got {interrupted_run['status']}"
+    interrupted_run = await wait_for_interrupt(client, thread_id, run_id)
+    if interrupted_run is None:
+        return
     elog("✅ Interrupt detected", {"run_id": run_id})
 
     # Mark as resolved (goto END command)
@@ -750,7 +700,7 @@ async def test_human_in_loop_streaming_interrupt_resume_e2e():
 
     # Phase 2: Verify interrupted state (wait for server-side run to settle)
     interrupted_run = await wait_for_run_settle(client, thread_id, initial_run_id)
-    assert interrupted_run["status"] == "interrupted", f"Expected 'interrupted', got '{interrupted_run['status']}'"
+    await assert_paused_for_input(client, thread_id, interrupted_run)
     elog("✅ Run interrupted", {"run_id": initial_run_id})
 
     # Phase 3: Stream resume command
@@ -815,3 +765,28 @@ async def test_human_in_loop_streaming_interrupt_resume_e2e():
                 "final_ai_response": final_ai_message,
             },
         )
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_interrupt_pause_reports_a_successful_run_on_an_interrupted_thread() -> None:
+    """LangGraph Platform parity: only a cancelled run is "interrupted"; a pause shows on the thread."""
+    client = get_e2e_client()
+    thread = await client.threads.create()
+    thread_id = thread["thread_id"]
+
+    paused = await client.runs.create(thread_id, "subgraph_hitl_agent", input={"foo": "Test value."})
+    paused_run = await await_terminal_run(client, thread_id, paused["run_id"])
+    elog("Run paused at interrupt()", paused_run)
+
+    await assert_paused_for_input(client, thread_id, paused_run)
+    state = await client.threads.get_state(thread_id)
+    assert state["next"], "Expected a pending node while paused"
+    assert [i["value"] for task in state["tasks"] for i in task["interrupts"]] == ["Provide value:"]
+
+    resumed = await client.runs.create(thread_id, "subgraph_hitl_agent", command={"resume": " resumed"})
+    resumed_run = await await_terminal_run(client, thread_id, resumed["run_id"])
+
+    assert resumed_run["status"] == "success"
+    assert (await client.threads.get(thread_id))["status"] == "idle"
+    assert (await client.threads.get_state(thread_id))["next"] == []

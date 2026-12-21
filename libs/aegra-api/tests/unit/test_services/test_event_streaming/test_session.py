@@ -646,6 +646,28 @@ class TestExpiredBrokerBackstop:
             ("lifecycle", "completed"),
         ]
 
+    async def test_paused_run_with_lost_end_frame_synthesizes_interrupted_lifecycle(
+        self, manager: BrokerManager
+    ) -> None:
+        # A human-input pause persists as run status "success"; the replayed interrupt marks the pause.
+        broker = manager.get_or_create_broker("run-old")
+        await broker.put(
+            "run-old_event_1",
+            ("values", _protocol_event("values", {"a": 1}, interrupts=[{"id": "int-1", "value": {"q": "ok?"}}])),
+        )
+        events = await asyncio.wait_for(
+            _collect(
+                _make_session(
+                    "t1",
+                    channels={"lifecycle"},
+                    run_ids=("run-old",),
+                    statuses={"run-old": "success"},
+                )
+            ),
+            timeout=2.0,
+        )
+        assert events[-1]["params"]["data"]["event"] == "interrupted"
+
     async def test_error_status_synthesizes_failed_lifecycle(self, manager: BrokerManager) -> None:
         broker = manager.get_or_create_broker("run-old")
         await broker.put("run-old_event_1", ("values", _protocol_event("values", {"a": 1})))
