@@ -62,7 +62,8 @@
             "pages": [
               "guides/store",
               "guides/semantic-store",
-              "guides/subgraphs"
+              "guides/subgraphs",
+              "guides/attempt-bound-writes"
             ]
           },
           {

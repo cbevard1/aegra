@@ -5,6 +5,7 @@ managers, streaming service) can import it without circular dependencies.
 """
 
 import asyncio
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from uuid import uuid4
 
@@ -35,6 +36,20 @@ class RunAttempt:
 
     def __post_init__(self) -> None:
         self.claim_id = f"{self.worker_name}:{uuid4()}"
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutingRun:
+    """The run a graph is executing in the current context. ``attempt`` is None outside a worker."""
+
+    run_id: str
+    thread_id: str
+    user_id: str
+    attempt: RunAttempt | None
+
+
+# Set around graph execution; node tasks and threads inherit a copy of the context.
+executing_run: ContextVar[ExecutingRun | None] = ContextVar("aegra_executing_run", default=None)
 
 
 async def finish_before_cancel(task: asyncio.Task[None]) -> None:

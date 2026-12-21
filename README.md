@@ -104,6 +104,7 @@ async for chunk in client.runs.stream(
 - **[MCP support](https://modelcontextprotocol.io/)** - Use deployed agents as tools in Claude Desktop, Cursor, and any MCP client
 - **[Worker architecture](https://docs.aegra.dev/guides/worker-architecture)** - Redis job queue with 30 concurrent runs per instance, lease-based crash recovery, and horizontal scaling across multiple instances
   - Before upgrading, check that [worker graphs](https://docs.aegra.dev/guides/worker-architecture#checkpoints-during-takeover) support `copy(update=...)` and use the injected checkpointer. If you restrict [Redis permissions](https://docs.aegra.dev/guides/worker-architecture#redis-data-layout), allow `EVALSHA`, `SCRIPT LOAD` and the script's commands, keys and channels. Drain all old workers to complete the upgrade.
+- **[Attempt-bound application writes](https://docs.aegra.dev/guides/attempt-bound-writes)** - Commit a graph's own PostgreSQL writes only while its run attempt still owns the run, so a replaced worker cannot publish a stale result
 - **[Scheduled cron jobs](https://docs.aegra.dev/guides/cron)** - Trigger runs on a schedule with standard 5-field or seconds-level 6-field expressions, IANA timezone support, and multi-instance safe `SKIP LOCKED` claim
 - **[Webhooks](https://docs.aegra.dev/guides/webhooks)** - Get a POST with the result when a run or a cron-fired run finishes, with LangGraph-compatible payloads and an SSRF-safe URL policy
 - **[Human-in-the-loop](https://docs.aegra.dev/guides/human-in-the-loop)** - Approval gates and user intervention points

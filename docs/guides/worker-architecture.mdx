@@ -253,6 +253,12 @@ Before executing a node, workers reject root graphs that override saver selectio
 Custom nested graphs that select their own saver can bypass the worker checkpointer.
 Recovery can repeat a step, so make external effects such as tool calls and Store writes idempotent.
 
+### Application writes during takeover
+
+Graph code can bind its own PostgreSQL writes to the attempt with `attempt_transaction` from `aegra_api.attempt`.
+It takes the same shared lock on the run row, so a revoked attempt cannot commit application data either.
+See [Attempt-bound application writes](/guides/attempt-bound-writes) for the supported databases and failure behavior.
+
 ### Streams during takeover
 
 For every event, including each token, the worker reads the Redis revision or reuses the one it just wrote, then checks its claim in PostgreSQL.
@@ -388,6 +394,7 @@ All worker settings are configured via environment variables. See the [environme
 | `services/run_status.py` | Database status updates |
 | `services/run_preparation.py` | Run creation (validate, persist, submit) |
 | `services/worker_checkpointer.py` | Guards worker checkpoint and pending writes in PostgreSQL |
+| `attempt.py` | Public `attempt_transaction` for application writes bound to the attempt |
 | `services/lease_reaper.py` | Background task recovering crashed worker runs |
 | `services/broker.py` | In-memory broker + factory |
 | `services/redis_broker.py` | Redis pub/sub broker for SSE |
