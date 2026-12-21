@@ -19,6 +19,7 @@ from aegra_api.core.orm import _get_session_maker
 from aegra_api.core.redis_manager import redis_manager
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.metrics import REAPER_RECOVERED_RUNS
+from aegra_api.services.run_completion import notify_run_completed
 from aegra_api.services.run_status import set_thread_status_if_no_active_runs
 from aegra_api.services.webhook_delivery import RunOutcome, job_for_webhook, report_run
 from aegra_api.settings import settings
@@ -131,7 +132,7 @@ class LeaseReaper:
         retryable: list[str] = []
         exhausted: list[str] = []
         exhausted_threads_by_user: dict[str, set[str]] = {}
-        failed_jobs: list[RunJob] = []
+        failed_jobs: list[tuple[RunJob, str | None]] = []
 
         maker = _get_session_maker()
         async with maker() as session:
@@ -143,6 +144,7 @@ class LeaseReaper:
                     RunORM.execution_params,
                     RunORM.assistant_id,
                     RunORM.created_at,
+                    RunORM.claimed_by,
                 )
                 .where(
                     RunORM.run_id.in_(run_ids),
@@ -152,7 +154,8 @@ class LeaseReaper:
                 .with_for_update(skip_locked=True)
             )
 
-            for run_id, thread_id, user_id, execution_params, assistant_id, created_at in locked_result.fetchall():
+            rows = locked_result.fetchall()
+            for run_id, thread_id, user_id, execution_params, assistant_id, created_at, claimed_by in rows:
                 params = dict(execution_params or {})
                 retry_count = params.get("_retry_count", 0) + 1
                 params["_retry_count"] = retry_count
@@ -193,7 +196,7 @@ class LeaseReaper:
                         params, run_id=run_id, thread_id=thread_id, assistant_id=assistant_id, created_at=created_at
                     )
                     if failed_job is not None:
-                        failed_jobs.append(failed_job)
+                        failed_jobs.append((failed_job, claimed_by))
                     logger.error(
                         "Run exceeded max retries, marking as permanently failed",
                         run_id=run_id,
@@ -218,10 +221,12 @@ class LeaseReaper:
                 )
             await session.commit()
             # This commit made the exhausted runs terminal, so their reports come from here.
-            for job in failed_jobs:
+            for job, claim_id in failed_jobs:
                 outcome = RunOutcome(status="error", error={"error": "Error", "message": _MAX_RETRIES_ERROR})
-                report_run(job, outcome, run_id=job.identity.run_id)
+                report_run(job, outcome, run_id=job.identity.run_id, claim_id=claim_id)
 
+        for run_id in exhausted:
+            await notify_run_completed(run_id, "error")
         return retryable, exhausted
 
     @staticmethod
