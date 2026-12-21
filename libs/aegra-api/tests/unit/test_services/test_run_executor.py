@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from redis import ConnectionError as RedisConnectionError
 
-from aegra_api.core.active_runs import RunAttempt, executing_runs
+from aegra_api.core.active_runs import ExecutingRun, RunAttempt, executing_run, executing_runs
 from aegra_api.models.auth import User
 from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, RunJob
 from aegra_api.models.runs import Durability
@@ -44,6 +44,41 @@ def _make_job(run_id: str = "run-1") -> RunJob:
 def _patch_execute_run_deps() -> dict[str, MagicMock | AsyncMock]:
     """Return a dict of patch targets and their mocks for execute_run tests."""
     return {}
+
+
+class TestExecutingRunContext:
+    """Graph code finds its run through executing_run, which backs aegra_api.attempt."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("claimed", [True, False], ids=["worker", "local"])
+    async def test_stream_graph_exposes_the_run_only_while_the_graph_executes(self, claimed: bool) -> None:
+        job = _make_job()
+        attempt = RunAttempt("run-1", "worker") if claimed else None
+        seen: list[ExecutingRun | None] = []
+
+        async def record(*_args: Any, **_kwargs: Any) -> None:
+            seen.append(executing_run.get())
+
+        graph = MagicMock()
+
+        @contextlib.asynccontextmanager
+        async def get_graph(*_args: Any, **_kwargs: Any) -> AsyncIterator[MagicMock]:
+            yield graph
+
+        service = MagicMock()
+        service.get_graph = get_graph
+        read_values = AsyncMock(return_value=None)
+
+        with (
+            patch("aegra_api.services.run_executor.get_langgraph_service", return_value=service),
+            patch("aegra_api.services.run_executor._stream_legacy", record),
+            patch.object(run_executor_module._thread_state_service, "read_thread_values", read_values),
+        ):
+            await run_executor_module._stream_graph(job, attempt=attempt)
+
+        assert seen == [ExecutingRun("run-1", "thread-1", "user-1", attempt)]
+        assert seen[0] is not None and seen[0].attempt is attempt
+        assert executing_run.get() is None
 
 
 class TestExecuteRunSuccess:

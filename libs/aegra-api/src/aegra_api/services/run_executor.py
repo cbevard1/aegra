@@ -12,7 +12,7 @@ from typing import Any
 
 import structlog
 
-from aegra_api.core.active_runs import RunAttempt, active_runs, executing_runs
+from aegra_api.core.active_runs import ExecutingRun, RunAttempt, active_runs, executing_run, executing_runs
 from aegra_api.core.auth_ctx import with_auth_ctx
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.otel import flush_otel_spans
@@ -194,12 +194,15 @@ async def _stream_graph(
         ) as graph,
         with_auth_ctx(job.user, job.user.permissions),  # type: ignore[arg-type]
     ):
+        # Lets graph code bind application writes to this run (aegra_api.attempt).
+        bound = executing_run.set(ExecutingRun(job.identity.run_id, job.identity.thread_id, job.user.identity, attempt))
         try:
             if job.execution.event_streaming_v2:
                 await _stream_native_v2(job, graph, execution_input, run_config, result, attempt=attempt)
             else:
                 await _stream_legacy(job, graph, execution_input, run_config, stream_modes, result, attempt=attempt)
         finally:
+            executing_run.reset(bound)
             # Also after a failure or cancel, so the cache shows what the run checkpointed before it stopped.
             # Thread config, not run_config: a run forked from an old checkpoint must read the newest one.
             result.thread_values = await _thread_state_service.read_thread_values(

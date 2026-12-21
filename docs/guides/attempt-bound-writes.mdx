@@ -1,0 +1,70 @@
+---
+title: "Attempt-bound application writes"
+description: "Commit application data from a graph only while the run attempt still owns its run."
+---
+
+A graph can write durable application data, such as a published result, before its run finishes. With [worker recovery](/guides/worker-architecture#crash-recovery), a worker that stalled can wake up after another worker took over the run, and its late write would overwrite the newer result. Checking ownership before opening your own transaction does not close this gap: the claim can be revoked between the check and the commit.
+
+`attempt_transaction` opens a PostgreSQL transaction that commits only while the attempt executing the graph still owns the run.
+
+```python
+from aegra_api.attempt import AttemptRevokedError, attempt_transaction
+
+
+async def publish(state: State) -> State:
+    try:
+        async with attempt_transaction() as conn:
+            await conn.execute(
+                "INSERT INTO reports (thread_id, body) VALUES (%s, %s) "
+                "ON CONFLICT (thread_id) DO UPDATE SET body = EXCLUDED.body",
+                (state["thread_id"], state["report"]),
+            )
+    except AttemptRevokedError:
+        # Another attempt owns the run now, or the run was cancelled. Nothing was written.
+        raise
+    return state
+```
+
+The run does not have to finish first. The write is committed when the `async with` block exits, while the run is still `running`.
+
+## How it works
+
+Inside the transaction, Aegra locks the run row with `FOR SHARE` and checks that it is still `running` under this attempt's claim. This is the same check that guards [checkpoint writes](/guides/worker-architecture#checkpoints-during-takeover). The lock is held until your transaction commits or rolls back, so the ownership check and your commit cannot be separated.
+
+Which side wins is decided by PostgreSQL, following the existing claim rules:
+
+| Order | Result |
+|:--|:--|
+| Your transaction takes the lock first | Your write commits. The reaper skips the locked row, and a cancel or takeover waits for your commit and then proceeds. |
+| A revocation commits first (requeue, takeover, cancel, or the run ended) | `attempt_transaction` raises `AttemptRevokedError` before your code runs. Nothing is written. |
+
+An expired lease alone does not revoke the attempt. Authority ends when a change that clears or replaces the claim, or ends the run, is committed.
+
+## Failure behavior
+
+- **Revoked attempt.** `AttemptRevokedError` is raised on entry. With Aegra's own connection the attempt is also cancelled, as it is for a rejected checkpoint.
+- **Error in your code.** Any exception raised inside the block rolls the transaction back and releases the lock. The attempt keeps its claim, so you can retry.
+- **Stalled transaction.** PostgreSQL ends a transaction that sits idle for the lease duration (`LEASE_DURATION_SECONDS`), or for the database's own shorter `idle_in_transaction_session_timeout`. Your writes are rolled back, the next statement raises a `psycopg` error, and recovery can proceed. The limit applies to this transaction only.
+- **Outside a run.** `NoActiveRunError` is raised when no graph is executing in the current context.
+
+Keep the transaction short. While it is open, the worker's lease renewal waits behind the lock. A transaction that outlasts the lease makes the worker stop its own attempt, and the run is then recovered by the reaper.
+
+## Supported databases
+
+The guarantee holds only when your write and Aegra's `runs` table are in the **same PostgreSQL database**, because a row lock cannot span databases.
+
+| Arrangement | Supported |
+|:--|:--|
+| `attempt_transaction()` | Yes. Borrows a connection from Aegra's LangGraph pool for the length of the block. It adds no pool, but a long block holds a connection that checkpoints also need. |
+| `attempt_transaction(conn)` with your own `psycopg.AsyncConnection` to the same database | Yes. Use this to write with your own role or pool. The role needs `SELECT` and `UPDATE` on `runs`, which PostgreSQL requires for a row lock. If the connection is already in a transaction, the block becomes a savepoint and the lock is held until your outer transaction ends. |
+| A connection to another database or service | No. There is no shared commit boundary. Checking first and writing elsewhere is a preflight check, not an atomic one. |
+| Other drivers (asyncpg, SQLAlchemy sessions) and synchronous nodes | Not supported. The block needs an async psycopg connection. |
+
+The connection from Aegra's pool returns rows as dictionaries and runs in a transaction for the block. Do not change session settings on it.
+
+## Limits
+
+- This does not make graph steps run exactly once. Recovery can repeat a node, so make the write itself idempotent, for example with an upsert.
+- Only statements inside the block are bound to the attempt. Tool calls, HTTP requests, Store writes and other effects are not.
+- In dev mode (`REDIS_BROKER_ENABLED=false`) there are no worker claims. The block still checks that the run is `running`, so a write after a cancel is rejected.
+- Full protection needs every worker to run a version with [attempt claims](/guides/worker-architecture#ownership-during-recovery).
