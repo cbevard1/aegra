@@ -87,6 +87,22 @@ class TestExecuteRunSuccess:
 
         mock_signal_end.assert_awaited_once_with("run-1", "success")
 
+    @pytest.mark.asyncio
+    async def test_graph_interrupt_ends_the_stream_as_interrupted_though_the_run_succeeds(self) -> None:
+        mock_finalize = AsyncMock(return_value=True)
+
+        with (
+            patch("aegra_api.services.run_executor.start_run", AsyncMock(return_value=True)),
+            patch("aegra_api.services.run_executor._stream_graph", _stream_filling({"count": 1}, interrupt=True)),
+            patch("aegra_api.services.run_executor.finalize_run", mock_finalize),
+            patch("aegra_api.services.run_executor.notify_run_completed", new_callable=AsyncMock) as mock_notify,
+            patch("aegra_api.services.run_executor.flush_otel_spans"),
+        ):
+            await execute_run(_make_job())
+
+        assert mock_finalize.await_args.kwargs["status"] == "success"
+        mock_notify.assert_awaited_once_with("run-1", "interrupted", error_type=None)
+
 
 class TestExecuteRunCancelledError:
     @pytest.mark.asyncio
@@ -864,12 +880,14 @@ class TestExecuteRunWebhook:
         assert outcome.run_started_at is not None
         assert outcome.run_started_at <= outcome.run_ended_at
 
-    async def test_graph_interrupt_is_finalized_as_interrupted(self) -> None:
+    async def test_graph_interrupt_is_finalized_as_a_successful_run_on_an_interrupted_thread(self) -> None:
         mock_notify, finalize, job = await self._execute(_stream_filling({"count": 1}, interrupt=True))
 
-        assert finalize.await_args.kwargs["status"] == "interrupted"
+        assert finalize.await_args.kwargs["status"] == "success"
         assert finalize.await_args.kwargs["thread_status"] == "interrupted"
-        assert self._outcome(mock_notify, job).values == {"count": 1}
+        outcome = self._outcome(mock_notify, job)
+        assert outcome.status == "success"
+        assert outcome.values == {"count": 1}
 
     async def test_failure_is_finalized_with_its_error_type_and_reports_partial_values(self) -> None:
         mock_notify, finalize, job = await self._execute(
@@ -1130,7 +1148,7 @@ class TestExecuteRunThreadValues:
         ("interrupt", "error", "timeout", "status"),
         [
             (False, None, False, "success"),
-            (True, None, False, "interrupted"),
+            (True, None, False, "success"),
             (False, RuntimeError("graph exploded"), False, "error"),
             (False, asyncio.CancelledError(), True, "error"),
             (False, asyncio.CancelledError(), False, "interrupted"),

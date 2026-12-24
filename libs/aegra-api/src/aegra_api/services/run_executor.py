@@ -60,12 +60,15 @@ async def execute_run(job: RunJob, *, attempt: RunAttempt | None = None) -> None
 
         final_output = await _stream_graph(job, result, attempt=attempt)
 
+        # The stream's end status keeps the pause visible: Agent Protocol v2 maps it to lifecycle "interrupted".
         status = "interrupted" if final_output.has_interrupt else "success"
+        # A human-input pause is a completed run on a paused thread, as on LangGraph Platform;
+        # run status "interrupted" is reserved for cancellation.
         finalized = await finalize_run(
             run_id,
             thread_id,
             user_id=user_id,
-            status=status,
+            status="success",
             thread_status="interrupted" if final_output.has_interrupt else "idle",
             output=final_output.data,
             webhook_job=job,

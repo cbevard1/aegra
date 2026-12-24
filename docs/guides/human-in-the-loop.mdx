@@ -8,7 +8,7 @@ Human-in-the-loop (HITL) lets you pause agent execution at specific points to ge
 ## How it works
 
 1. Your graph calls `interrupt()` at a decision point
-2. The run pauses and the thread status becomes `"interrupted"`
+2. The run ends with status `"success"` and the thread status becomes `"interrupted"`
 3. Your application retrieves the interrupt payload (what the agent wants to do)
 4. The user decides what to do (approve, edit, reject, respond)
 5. You resume the run with a `command` that tells the agent how to proceed
@@ -224,5 +224,6 @@ if state["interrupts"]:
 
 - Interrupts work transparently across subgraph boundaries
 - The thread status changes to `"interrupted"` when paused and `"idle"` when completed
+- A run that pauses at an interrupt finishes with status `"success"`, as on LangGraph Platform. Check the thread status (or `interrupts` on the thread) to detect a pause. Run status `"interrupted"` means the run was cancelled.
 - You can inspect the interrupt payload in thread state to show the user what the agent wants to do
 - Multiple sequential interrupts are supported in a single run

@@ -157,7 +157,9 @@ class ThreadEventSession:
                 return
 
         if run_status in _TERMINAL_RUN_STATUSES:
-            for envelope in self._project(f"{run_id}:status-end", ("end", {"status": run_status})):
+            # A human-input pause persists as "success"; its replayed interrupts tell it from a completed run.
+            end_status = "interrupted" if run_status == "success" and self._sent_interrupts else run_status
+            for envelope in self._project(f"{run_id}:status-end", ("end", {"status": end_status})):
                 yield envelope
             return
 

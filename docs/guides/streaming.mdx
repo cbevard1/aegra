@@ -179,7 +179,7 @@ If the run fails, the body is an error envelope instead of an output:
 `client.runs.wait()` raises on that envelope by default; pass `raise_error=False` to get it
 back as a dict. The same envelope is returned when the wait gives up before the run reaches a
 terminal state (`TimeoutError` or `IncompleteRun`), and by `client.runs.join()`, which returns it
-rather than raising. An interrupted run is not a failure — it returns its partial output with
+rather than raising. A run paused at an interrupt is not a failure — it returns its partial output with
 `__interrupt__`.
 
 ## Subgraph streaming

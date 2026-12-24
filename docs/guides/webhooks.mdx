@@ -41,8 +41,8 @@ Each run schedules one webhook delivery, after its final status is saved:
 
 | `status` | When |
 |:--|:--|
-| `success` | The graph finished. |
-| `interrupted` | The graph paused for human input, or the run was cancelled while running. |
+| `success` | The graph finished, or paused for human input. A paused thread has status `interrupted`. |
+| `interrupted` | The run was cancelled. |
 | `error` | The graph raised, the run hit `BG_JOB_TIMEOUT_SECS`, or workers kept crashing until `BG_JOB_MAX_RETRIES` ran out. |
 
 Whoever saves the final status schedules the delivery, so two processes never both report the same run. Delivery itself is [best effort](#delivery): it can be dropped, and a retry after a timeout can reach a receiver that already handled the first attempt, so deduplicate by `run_id`. A run that a worker hands back (lease loss, shutdown drain) fires when it finishes on the worker that completes it. A run cancelled while it executes reports the state it reached and its `run_started_at`. A run cancelled before it started, or whose worker stopped renewing its lease, fires `interrupted` from the cancel request with `values` and `run_started_at` set to `null`.

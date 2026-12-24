@@ -77,7 +77,8 @@ async def test_latest_state_human_in_loop_interrupt_e2e():
     # Check for geo-block
     check_and_skip_if_geo_blocked(run_info)
 
-    assert run_info["status"] == "interrupted"
+    assert run_info["status"] == "success"
+    assert (await client.threads.get(thread_id))["status"] == "interrupted"
 
     latest_state = await client.threads.get_state(thread_id=thread_id)
     elog("Threads.get_state latest (HITL)", latest_state)
