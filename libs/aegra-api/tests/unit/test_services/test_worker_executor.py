@@ -25,6 +25,7 @@ from aegra_api.services.worker_executor import (
     _LoadedRun,
     _requeue_drained_runs,
     _restore_trace_context,
+    fail_malformed_runs,
 )
 from aegra_api.settings import settings
 
@@ -160,10 +161,9 @@ class TestAcquireAndLoad:
     @pytest.mark.asyncio
     async def test_returns_none_when_lease_already_taken(self) -> None:
         session = AsyncMock()
-        update_result = MagicMock()
-        update_result.scalar_one_or_none.return_value = None
-        session.execute = AsyncMock(return_value=update_result)
-        session.rollback = AsyncMock()
+        session.execute.return_value = MagicMock()
+        session.execute.return_value.scalar_one_or_none.return_value = None
+        session.scalar.return_value = None
         maker = _make_session_maker(session)
 
         with patch(f"{MODULE}._get_session_maker", return_value=maker):
@@ -172,28 +172,23 @@ class TestAcquireAndLoad:
         assert result is None
         session.rollback.assert_awaited_once()
 
-    @pytest.mark.asyncio
-    async def test_returns_none_when_execution_params_is_none(self) -> None:
-        run_orm = _make_run_orm()
-        run_orm.execution_params = None
 
-        session = AsyncMock()
-        session.execute.return_value = MagicMock()
-        session.execute.return_value.scalar_one_or_none.return_value = run_orm
-        session.commit = AsyncMock()
-        maker = _make_session_maker(session)
+@pytest.mark.asyncio
+async def test_malformed_run_failure_notifies_after_commit() -> None:
+    session = AsyncMock()
+    session.execute.return_value = MagicMock()
+    session.execute.return_value.fetchall.return_value = [("run-1", "thread-1", "user-1")]
+    order: list[str] = []
+    session.commit.side_effect = lambda: order.append("commit")
 
-        attempt = RunAttempt(run_orm.run_id, "worker-0")
-        with (
-            patch(f"{MODULE}._get_session_maker", return_value=maker),
-            patch(f"{MODULE}.finalize_run", return_value=False) as finalize,
-            patch(f"{MODULE}.notify_run_completed") as notify,
-        ):
-            result = await _acquire_and_load(attempt)
+    with (
+        patch(f"{MODULE}.set_thread_status_if_no_active_runs", new_callable=AsyncMock),
+        patch(f"{MODULE}.notify_run_completed", side_effect=lambda *_: order.append("notify")) as notify,
+    ):
+        await fail_malformed_runs(session, RunORM.run_id == "run-1")
 
-        assert result is None
-        assert finalize.await_args.kwargs["attempt"] is attempt
-        notify.assert_not_awaited()
+    notify.assert_awaited_once_with("run-1", "error")
+    assert order == ["commit", "notify"]
 
 
 # ------------------------------------------------------------------

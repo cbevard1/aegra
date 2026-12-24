@@ -19,9 +19,10 @@ from datetime import UTC, datetime, timedelta
 import structlog
 from asgi_correlation_id import correlation_id
 from redis import RedisError
-from sqlalchemy import and_, or_, select, tuple_, update
+from sqlalchemy import ColumnElement, and_, func, or_, select, tuple_, update
 from sqlalchemy.exc import DBAPIError, DisconnectionError, ProgrammingError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from aegra_api.core.active_runs import RunAttempt, active_attempts, finish_before_cancel
 from aegra_api.core.orm import Run as RunORM
@@ -30,12 +31,13 @@ from aegra_api.core.redis_manager import redis_manager
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.span_enrichment import merge_run_metadata, prepare_run_otel_trace, set_trace_context
 from aegra_api.services.base_executor import BaseExecutor
+from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.run_completion import notify_run_completed
 from aegra_api.services.run_executor import (
     _TIMEOUT_ERROR,
     execute_run,
 )
-from aegra_api.services.run_status import finalize_run
+from aegra_api.services.run_status import finalize_run, set_thread_status_if_no_active_runs
 from aegra_api.services.webhook_delivery import job_for_run
 from aegra_api.settings import settings
 
@@ -44,6 +46,7 @@ logger = structlog.getLogger(__name__)
 # Terminal run states (kept local to avoid circular import with run_waiters -> executor)
 _TERMINAL_STATUSES = frozenset({"success", "error", "interrupted"})
 _POST_COMMIT_TIMEOUT_SECONDS = 30.0
+_MALFORMED_RUN_ERROR = "Run missing execution_params or invalid graph_id"
 _RUN_ID_PATTERN = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
@@ -413,7 +416,11 @@ class WorkerExecutor(BaseExecutor):
         async with maker() as session:
             run_id = await session.scalar(
                 select(RunORM.run_id)
-                .where(RunORM.status == "pending", RunORM.claimed_by.is_(None))
+                .where(
+                    RunORM.status == "pending",
+                    RunORM.claimed_by.is_(None),
+                    or_(local_run_filter(), malformed_run_filter()),
+                )
                 .order_by(RunORM.created_at.asc())
                 .limit(1)
             )
@@ -437,10 +444,13 @@ async def _load_webhook_job(run_id: str) -> RunJob | None:
 
 
 async def _get_run_identity(run_id: str) -> tuple[str, str] | None:
-    """Look up the thread and tenant identity for a run."""
+    """Return the thread and tenant only for a run with a locally registered graph."""
     maker = _get_session_maker()
     async with maker() as session:
-        result = await session.execute(select(RunORM.thread_id, RunORM.user_id).where(RunORM.run_id == run_id))
+        # A timeout or cancellation can interrupt an in-flight claim before eligibility is known.
+        result = await session.execute(
+            select(RunORM.thread_id, RunORM.user_id).where(RunORM.run_id == run_id, local_run_filter())
+        )
         row = result.one_or_none()
         if row is None:
             return None
@@ -462,54 +472,76 @@ class _LoadedRun:
         self.trace = trace
 
 
-async def _acquire_and_load(attempt: RunAttempt) -> _LoadedRun | None:
-    """Acquire lease and load job in a single DB session.
+def local_run_filter() -> ColumnElement[bool]:
+    # Compare JSONB directly so a malformed numeric ID cannot match a graph named "123".
+    graph_ids = list(get_langgraph_service().list_graphs())
+    return RunORM.execution_params["graph_id"].in_(graph_ids)
 
-    If the row is missing execution_params (data corruption / pre-migration
-    row), release the claim and mark the run as errored.
-    """
+
+def malformed_run_filter() -> ColumnElement[bool]:
+    # IS DISTINCT FROM also catches SQL NULL when the column or key is missing.
+    return func.jsonb_typeof(RunORM.execution_params["graph_id"]).is_distinct_from("string")
+
+
+async def fail_malformed_runs(session: AsyncSession, eligible: ColumnElement[bool]) -> None:
+    """Fail unroutable runs only while still unclaimed or expired."""
+    result = await session.execute(
+        update(RunORM)
+        .where(eligible, malformed_run_filter())
+        .values(
+            status="error",
+            error_message=_MALFORMED_RUN_ERROR,
+            claimed_by=None,
+            lease_expires_at=None,
+            updated_at=datetime.now(UTC),
+        )
+        .returning(RunORM.run_id, RunORM.thread_id, RunORM.user_id)
+    )
+    threads_by_user: dict[str, set[str]] = {}
+    failed = result.fetchall()
+    for _, thread_id, user_id in failed:
+        threads_by_user.setdefault(user_id, set()).add(thread_id)
+    for user_id, thread_ids in threads_by_user.items():
+        await set_thread_status_if_no_active_runs(session, thread_ids, "error", user_id=user_id)
+    await session.commit()
+
+    for run_id, _, _ in failed:
+        logger.error(_MALFORMED_RUN_ERROR, run_id=run_id)
+        await notify_run_completed(run_id, "error")
+
+
+async def _acquire_and_load(attempt: RunAttempt) -> _LoadedRun | None:
+    """Claim a pending run for a locally registered graph and load its saved job."""
     run_id, worker_name = attempt.run_id, attempt.worker_name
     duration = settings.worker.LEASE_DURATION_SECONDS
     deadline = asyncio.get_running_loop().time() + duration
     lease_until = datetime.now(UTC) + timedelta(seconds=duration)
+    pending = and_(RunORM.run_id == run_id, RunORM.status == "pending", RunORM.claimed_by.is_(None))
+    local = local_run_filter()
     maker = _get_session_maker()
     async with maker() as session:
         result = await session.execute(
             update(RunORM)
-            .where(
-                RunORM.run_id == run_id,
-                RunORM.status == "pending",
-                RunORM.claimed_by.is_(None),
-            )
+            .where(pending, local)
             .values(claimed_by=attempt.claim_id, lease_expires_at=lease_until, status="running")
             .returning(RunORM)
         )
         run_orm = result.scalar_one_or_none()
         if run_orm is None:
+            malformed = await session.scalar(select(malformed_run_filter()).where(pending, local.is_not(True)))
+            if malformed is True:
+                await fail_malformed_runs(session, pending)
+                return None
+            if malformed is False:
+                logger.warning("Discarding run for an unregistered graph", run_id=run_id, worker=worker_name)
             await session.rollback()
             return None
 
         await session.commit()
         attempt.lease_deadline = deadline
-
-    if run_orm.execution_params is None:
-        logger.warning("Missing execution_params after lease", run_id=run_id, worker=worker_name)
-        if await finalize_run(
-            run_id,
-            run_orm.thread_id,
-            user_id=run_orm.user_id,
-            status="error",
-            thread_status="error",
-            error="Run missing execution_params (data corruption or pre-migration row)",
-            webhook_job=None,
-            attempt=attempt,
-        ):
-            await notify_run_completed(run_id, "error")
-        return None
-
-    job = RunJob.from_run_orm(run_orm)
-    trace = run_orm.execution_params.get("trace", {})
-    return _LoadedRun(job=job, trace=trace)
+        job = RunJob.from_run_orm(run_orm)
+        trace = (run_orm.execution_params or {}).get("trace", {})
+        return _LoadedRun(job=job, trace=trace)
 
 
 async def _requeue_drained_runs(attempts: list[RunAttempt]) -> None:
@@ -528,7 +560,8 @@ async def _requeue_drained_runs(attempts: list[RunAttempt]) -> None:
                 or_(
                     and_(RunORM.status == "running", tuple_(RunORM.run_id, RunORM.claimed_by).in_(claims)),
                     and_(RunORM.status == "pending", RunORM.claimed_by.is_(None), RunORM.run_id.in_(unclaimed)),
-                )
+                ),
+                local_run_filter(),
             )
             .values(status="pending", claimed_by=None, lease_expires_at=None)
             .returning(RunORM.run_id)
@@ -536,6 +569,8 @@ async def _requeue_drained_runs(attempts: list[RunAttempt]) -> None:
         reset_ids = [row[0] for row in result.fetchall()]
         await session.commit()
 
+    if skipped := {attempt.run_id for attempt in attempts}.difference(reset_ids):
+        logger.warning("Skipping drain requeue for missing, finished or non-local runs", run_ids=sorted(skipped))
     if not reset_ids:
         return
 

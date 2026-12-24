@@ -19,6 +19,7 @@ from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.models.auth import User
 from aegra_api.models.run_job import RunIdentity, RunJob
+from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.lease_reaper import LeaseReaper
 from aegra_api.services.run_status import finalize_run, start_run
 from aegra_api.services.thread_state_service import ThreadValues
@@ -31,7 +32,9 @@ Maker = async_sessionmaker[AsyncSession]
 
 
 @pytest.fixture
-async def maker(worker_db: psycopg.AsyncConnection) -> AsyncIterator[Maker]:
+async def maker(worker_db: psycopg.AsyncConnection, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Maker]:
+    # Workers claim only runs whose saved graph is registered locally.
+    monkeypatch.setattr(get_langgraph_service(), "list_graphs", lambda: {"graph": "graph.py"})
     engine = create_async_engine(settings.db.database_url)
     session_maker = async_sessionmaker(engine, expire_on_commit=False)
     try:
